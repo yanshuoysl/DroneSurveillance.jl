@@ -22,7 +22,7 @@ function computation_timing_summary(steps, episode_wall_seconds)
         environment_seconds=total(t -> t.environment.wall_seconds),
         belief_update_seconds=total(t -> t.belief_update.wall_seconds),
         gc_seconds=total(t -> sum(t[p].gc_seconds for p in phases)),
-        includes_gc=true, excludes=(:logging, :plotting, :gif, :step_images, :startup, :warmup),
+        includes_gc=true, excludes=(:between_phase_logging, :plotting, :gif, :step_images, :startup, :warmup),
         method=:phase_wall_minus_reported_compilation)
 end
 

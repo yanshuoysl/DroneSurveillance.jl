@@ -2,19 +2,8 @@
     adaptive_reward(pomdp, s::AdaptiveState, action, sp::AdaptiveState)
     reward(pomdp, s::AdaptiveState, action, sp::AdaptiveState)
 
-Transition reward for the AR-POMDP: +100 on entry into the goal, -100 for an
-actual boundary or obstacle collision, and -1 otherwise (including stay, rotation, and
-ordinary movement). These are alternative rewards, not bonuses added to a
-step cost. An already terminal source has reward 0 on its absorbing transition.
-
-Executed boundary crossings and obstacle entries are unsafe collisions and
-receive -100. Staying at the source (including a frozen outward command) is
-not a collision and receives -1. All six actions have defined transitions.
-
-Sources and destinations must be canonical, have consistent outcome labels,
-and form a feasible configuration/mode transition. The numeric reward does
-not use counts, their increment, theta, or the HDR. Counts are never changed.
-There is no legacy occupancy reward in the AR model.
+An active source earns +1 on goal entry, -1 on obstacle or boundary collision,
+and 0 on other transitions. Absorbing transitions earn 0.
 """
 function adaptive_reward(pomdp::DroneSurveillancePOMDP, s::AdaptiveState,
                           action::Integer, sp::AdaptiveState)
@@ -25,9 +14,8 @@ function adaptive_reward(pomdp::DroneSurveillancePOMDP, s::AdaptiveState,
     is_feasible_successor(pomdp, s.config, s.mode, action, sp.config, sp.mode) ||
         throw(ArgumentError("reward requires a feasible configuration/mode transition"))
     is_terminal(source) && return 0.0
-    is_goal(destination) && return 100.0
-    is_unsafe(destination) && return -100.0
-    return -1.0
+    is_unsafe(destination) && return -1.0
+    return is_goal(destination) ? 1.0 : 0.0
 end
 
 POMDPs.reward(pomdp::DroneSurveillancePOMDP, s::AdaptiveState,

@@ -144,17 +144,11 @@ belief updater that can access the true mode or infer a unique observed history.
 
 ## Transition reward
 
-`adaptive_reward(pomdp, s, a, sp)` (also available as the four-argument
-`POMDPs.reward` method for AdaptiveState) gives +100 on goal entry, -100 on
-boundary/obstacle collision, and -1 otherwise. Terminal-source absorbing transitions
-give 0, so goal/collision rewards do not repeat. These are total transition
-rewards, with no added step cost on goal or collision entry.
-
-The reward validates canonical states and feasible configuration/mode pairs,
-but its numeric value does not depend on phi, the count update, theta, or the
-HDR. Input histories remain unchanged. Feasible unsafe entries include boundary
-crossings and obstacle collisions and receive -100. All six actions have rows at
-every active pose. Staying before a boundary or obstacle costs -1.
+`adaptive_reward(pomdp, s, a, sp)` pays +1 on goal entry, -1 on collision
+entry, and 0 on other transitions. Goal and collision states are absorbing.
+The function validates the successor and leaves both count histories intact.
+For an active parent and a candidate row, the expected immediate reward is
+the probability of goal entry minus the probability of collision.
 
 ## Remaining model integration
 

@@ -34,8 +34,8 @@ end
                 if outward
                     @test DS.is_feasible_successor(model,r,mode,a,DS.UNSAFE_CONFIG,mode)
                     rewards = [reward(model,s,a,sp) for sp in distribution.vals]
-                    @test Set(rewards) == Set([-1.0,-100.0])
-                    @test sum(distribution.probs .* rewards) ≈ -50.5
+                    @test Set(rewards) == Set([-1.0,0.0])
+                    @test sum(distribution.probs .* rewards) ≈ -0.5
                     key = DS.CountKey(model,r,mode,a,DS.UNSAFE_CONFIG,mode)
                     @test DS.count_value(model,DS.increment_count(model,s.counts,key),key) == 3
                     @test isempty(s.counts.increments)

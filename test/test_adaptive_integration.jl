@@ -60,21 +60,21 @@ end
         frozen = DS.HiddenFaultEnvironment(1,1;fault_steps=[],initial_mode=edge.mode)
         frozen_outward = DS.physical_step(p,frozen,edge,4,1)
         @test frozen_outward.sp.config == edge.config
-        @test reward(p,edge,4,frozen_outward.sp) == -1
+        @test reward(p,edge,4,frozen_outward.sp) == 0
         healthy_edge = DS.adaptive_state(p,edge.config)
         boundary_impact = DS.physical_step(p,healthy,healthy_edge,4,1)
         @test DS.is_unsafe(boundary_impact.sp)
-        @test reward(p,healthy_edge,4,boundary_impact.sp) == -100
+        @test reward(p,healthy_edge,4,boundary_impact.sp) == -1
         @test sum(values(boundary_impact.sp.counts.increments)) == 1
         blocked = DS.DroneSurveillancePOMDP(obstacles=[DS.DSPos(4,3)])
         impact = DS.physical_step(blocked,healthy,start,4,1)
         @test DS.is_unsafe(impact.sp)
         @test impact.attempted == DS.DSState((4,3))
-        @test reward(blocked,start,4,impact.sp) == -100
+        @test reward(blocked,start,4,impact.sp) == -1
         @test_throws ArgumentError DS.physical_step(blocked,healthy,impact.sp,5,2)
         stays = DS.physical_step(blocked,DS.HiddenFaultEnvironment(1,1;fault_steps=[1],fault_actions=[4]),start,4,1)
         @test !DS.is_unsafe(stays.sp)
-        @test reward(blocked,start,4,stays.sp) == -1
+        @test reward(blocked,start,4,stays.sp) == 0
         @test_throws ArgumentError DS.HiddenFaultEnvironment(2,1;fault_steps=[1,2])
         @test_throws ArgumentError DS.HiddenFaultEnvironment(2,2;fault_steps=[2,1])
         @test_throws ArgumentError DS.HiddenFaultEnvironment(2,2;fault_steps=[1,1])
@@ -131,7 +131,7 @@ end
                 @test result.steps == 1
                 @test only(result.history).a == 4
                 @test result.reason == (fails ? :horizon : :goal)
-                @test result.total_reward == (fails ? -1 : 100)
+                @test result.total_reward == (fails ? 0 : 1)
                 @test policy.stage == 1 && policy._pending === nothing
                 @test policy._exact_updater._pending === nothing
                 @test sum(values(result.final_state.counts.increments)) == 1
@@ -169,7 +169,7 @@ end
         @test sum(values(result.final_state.counts.increments)) == 2
         @test all(sum(values(s.counts.increments)) == 2 for s in support(result.final_belief))
         @test only(filter(s->s.t==2,collect(result.history))).decision.stage == 1
-        @test any(any(>(2),hdr.distribution.alpha) for hdr in values(vf2._hdrs))
+        @test any(any(>(2),set.region.phi) for set in values(vf2._row_sets))
     end
 
     @testset "Empty episodes, artifacts and output validation" begin

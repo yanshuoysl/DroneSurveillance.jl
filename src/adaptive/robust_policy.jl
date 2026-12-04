@@ -4,10 +4,9 @@ Finite-horizon policy using the paper-layout robust decision. Its matching
 decision stage only after a successful observation update. Planning receives
 only a belief; no physical simulator state, fault schedule, or true mode.
 
-The value function should be fitted at planning points first. Action selection
-does not silently fit, shorten the horizon, or replace missing continuations
-with a posterior-mean model. Unfitted layers retain their explicit rotate-policy
-lower bound. Repeated action queries for the same pending prior reuse its model.
+The policy uses the fitted next-stage alpha vectors. A missing successor support
+triggers a backward fit from the current belief. Repeated action queries for
+the same pending prior reuse its selected model.
 Optional tied_action_rdn=true samples uniformly among numerical maxima using
 a separate RNG seeded by tie_seed (default vf.seed). Reset restarts that stream.
 """
@@ -171,7 +170,8 @@ function check_receding_stage(policy::RecedingHorizonRobustPolicy)
     return nothing
 end
 
-function POMDPs.action(policy::RecedingHorizonRobustPolicy, b::ExactAdaptiveBelief)
+function POMDPs.action(policy::RecedingHorizonRobustPolicy, b::ExactAdaptiveBelief;
+                       belief_progress=nothing)
     check_receding_stage(policy)
     policy.particle_count === nothing || length(b) <= policy.particle_count ||
         throw(ArgumentError("initial belief exceeds particle budget; initialize it with the matching updater"))
@@ -185,11 +185,16 @@ function POMDPs.action(policy::RecedingHorizonRobustPolicy, b::ExactAdaptiveBeli
     local_horizon = min(template.horizon,policy.episode_horizon-policy.stage)
     local_vf = RobustValueFunction(template.pomdp;horizon=local_horizon,
         epsilon=template.epsilon,n_samples=template.n_samples,seed=template.seed,
-        options=template.options)
-    report = fit_value_function!(local_vf,b)
+        uncertainty=template.uncertainty,planning_particles=template.planning_particles,options=template.options)
+    report = fit_value_function!(local_vf,b;belief_progress)
     local_policy = RobustPolicy(local_vf;tied_action_rdn=policy.tied_action_rdn,tie_seed=policy.tie_seed)
     local_policy._tie_rng = copy(policy._tie_rng)
-    a = action(local_policy,b)
+    fitted = report.root_decision
+    decision = select_robust_action(fitted.action_results,0,local_vf;
+        tied_action_rdn=policy.tied_action_rdn,rng=local_policy._tie_rng)
+    prepare_decision!(local_policy._exact_updater,b,decision)
+    local_policy._pending = decision
+    a = decision.action
     # Commit only after fitting and row selection succeed.
     policy._policy = local_policy
     policy._pending_stage = policy.stage

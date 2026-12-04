@@ -7,28 +7,92 @@ end
 if !isdefined(@__MODULE__, :run_adaptive_example)
     include(joinpath(@__DIR__,"..","examples","run_adaptive.jl"))
 end
+if !isdefined(@__MODULE__, :run_bar_pomcp_example)
+    include(joinpath(@__DIR__,"..","examples","run_bar_pomcp.jl"))
+end
+
+@testset "BAR-POMCP episode files and recorded action values" begin
+    mktempdir() do root
+        config_path = joinpath(root, "bar_pomcp.toml")
+        write(config_path, """
+            [planning]
+            lookahead = 1
+            simulations = 24
+
+            [simulation]
+            episode_horizon = 1
+
+            [timing]
+            profile_components = true
+
+            [output]
+            directory = "runs"
+            """)
+        terminal = IOBuffer()
+        result = run_bar_pomcp_example(config_path; io=terminal)
+        @test dirname(result.output_directory) == joinpath(root, "runs")
+        @test result.steps == 1
+        @test all(isfile, (result.gif_path, result.log_path, result.reward_csv_path,
+            result.reward_chart_path, result.timing_path, result.console_log_path))
+        @test length(result.jpg_paths) == 2
+        @test all(path -> open(f -> read(f,3),path) == UInt8[0xff,0xd8,0xff], result.jpg_paths)
+        @test readlines(result.reward_csv_path) == ["step,reward", "1,$(only(result.history).r)"]
+        console = read(result.console_log_path,String)
+        @test console == String(take!(terminal))
+        @test first(findfirst("Saved console log", console)) < first(findfirst("BAR-POMCP component timings", console))
+        timing = JSON.parsefile(result.timing_path)
+        components = Dict(entry["component"] => entry for entry in timing["components"])
+        @test components["search"]["calls"] == components["exact_posterior"]["calls"] == 1
+        @test components["simulate"]["calls"] == components["root_sample"]["calls"] == 24
+        @test components["backup"]["calls"] == components["tree_step"]["calls"] == 24
+        @test components["rollout"]["calls"] > 0
+        @test components["row_lookup"]["calls"] == components["tree_step"]["calls"] + components["rollout_step"]["calls"]
+        @test all(isfinite(entry["wall_seconds"]) && entry["wall_seconds"] >= 0 for entry in values(components))
+
+        events = JSON.parse.(readlines(result.log_path))
+        config = only(e for e in events if e["event"] == "configuration")
+        @test config["rewards"] == Dict("collision"=>-1.0, "ordinary"=>0.0, "goal"=>1.0)
+        @test only(e for e in events if e["event"] == "physical_transition")["reward"] ==
+            only(result.history).r
+        @test last(events)["total_reward"] == result.total_reward
+        decision = only(saved_action_value_decisions(events))
+        @test decision.action == only(result.history).a
+        @test decision.action_values == only(result.history).decision.action_values
+        @test length(decision.action_values) == 6
+        replay = render_saved_adaptive_artifacts(result.log_path; generate_gif=false,
+            jpg_directory=joinpath(root, "replayed"))
+        @test read.(replay.jpg_paths) == read.(result.jpg_paths)
+    end
+end
 
 @testset "Episode debugging logs and step media" begin
     mktempdir() do root
         terminal = IOBuffer()
-        args = ["42","8",root,"2","--lookahead","1","--particles","128"]
+        args = ["42","8",root,"2","--lookahead","1","--particles","128","--fault_time_step","5","--fault_type","1"]
         result = run_adaptive_example(args;io=terminal,warmup=false)
         console = read(result.console_log_path,String)
         @test console == String(take!(terminal))
         @test count("simulator truth BEFORE action",console) == result.steps == 8
         @test count("belief available actions:",console) == result.steps
         @test occursin("belief poses BEFORE action",console)
-        @test occursin("boundary risk: 4 (move_right)",console)
+        @test occursin("boundary risk: 2 (backward)",console)
         @test !occursin("boundary veto:",console)
         @test occursin("log_probability=",console)
         events = JSON.parse.(readlines(result.log_path))
         seventh = only(filter(e -> e["event"] == "decision" && e["step"] == 7,events))
         truth = only(filter(e -> e["event"] == "physical_transition" && e["step"] == 7,events))["simulator_truth"]
         @test seventh["available_actions"] == collect(1:6)
-        @test truth["source"] == Dict("position"=>[2,5],"heading"=>90)
+        source_pose = result.history[7].s.config
+        @test truth["source"] == Dict("position"=>collect(source_pose.quad),"heading"=>source_pose.heading)
         @test truth["source_available_actions"] == collect(1:6)
-        right = only(filter(b -> b["action"] == 4,seventh["boundary_risks"]))
-        @test 0 < right["outward_probability"] < 1e-6
+        # On step 2 the belief is north-facing, so Backward exits at y=1.
+        second = only(filter(e -> e["event"] == "decision" && e["step"] == 2,events))
+        backward = only(filter(b -> b["action"] == 2,second["boundary_risks"]))
+        configurations = second["prior"]["configurations"]
+        @test all(c["heading"] == 0 for c in configurations)
+        south_edge_mass = sum(c["probability"] for c in configurations if c["position"][2] == 1)
+        @test backward["outward_probability"] ≈ south_edge_mass
+        @test 0 < south_edge_mass < 1
         @test all(e["available_actions"] == collect(1:6) && length(e["candidates"]) == 6
                   for e in events if e["event"] == "decision")
         @test all(haskey(c,"available_actions") for c in seventh["prior"]["configurations"])
@@ -70,23 +134,23 @@ end
         @test all(occursin(s,chart_text) for s in ("Step 7","Forward","Backward","Left","Right","CW","CCW","Chosen"))
         @test occursin(string(round(seventh["candidates"][4]["value"];digits=6)),chart_text)
 
-        # Step 7 must depict the east-facing decision pose, before its clockwise turn.
+        # Step 4 must depict (1,4) before moving forward to (1,5).
         # Compare the encoded pixels with an independently rendered known source pose.
-        expected_png = joinpath(root,"expected_step7.png")
-        expected_jpg = joinpath(root,"expected_step7.jpg")
+        expected_png = joinpath(root,"expected_step4.png")
+        expected_jpg = joinpath(root,"expected_step4.jpg")
         expected_pose = DroneSurveillanceAdaptive.adaptive_state(result.pomdp,
-            DroneSurveillanceAdaptive.DSState((2,5),90),Tuple(Bool.(truth["source_mode"])))
+            DroneSurveillanceAdaptive.DSState((1,4),0),DroneSurveillanceAdaptive.NOMINAL_MODE)
         Compose.draw(Compose.PNG(expected_png,1800 * Compose.px,1000 * Compose.px),
             render_adaptive_figure(result.pomdp,
-                (;t=7,s=expected_pose,phase=:before_action,decision=chart_decisions[7]),limits))
+                (;t=4,s=expected_pose,phase=:before_action,decision=chart_decisions[4]),limits))
         FFMPEG.ffmpeg_exe(`-v error -nostdin -n -i $expected_png -frames:v 1
             -q:v 2 -pix_fmt yuvj420p $expected_jpg`)
-        @test read(result.jpg_paths[7]) == read(expected_jpg)
+        @test read(result.jpg_paths[4]) == read(expected_jpg)
         svg = IOBuffer()
         Compose.draw(Compose.SVG(svg,800 * Compose.px,800 * Compose.px),
-            render(result.pomdp,(;t=7,s=expected_pose,phase=:before_action)))
+            render(result.pomdp,(;t=4,s=expected_pose,phase=:before_action)))
         title = String(take!(svg))
-        @test occursin("Step 7",title) && !occursin("before action",title)
+        @test occursin("Step 4",title) && !occursin("before action",title)
 
         # Replay must reconstruct exactly the same labelled frames from saved poses.
         before = read(result.log_path)

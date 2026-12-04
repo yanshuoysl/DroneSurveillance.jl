@@ -7,36 +7,54 @@ end
 Base.showerror(io::IO, e::RobustPlanningError) = print(io, e.kind, ": ", e.message)
 
 """Numerical tolerances and explicit resource limits; exceeding a limit throws."""
+# Base.@kwdef struct RobustPlannerOptions
+#     gap_tolerance::Float64 = 1e-5
+#     max_iterations::Int = 10_000
+#     dual_step_scale::Float64 = 1.0  # Accepted for older configurations.
+#     max_hypotheses::Int = 5000
+#     max_supports::Int = 1000
+#     max_cached_actions::Int = 6000
+#     max_cached_rows::Int = 50_000
+#     max_edges::Int = 50_000
+#     max_total_edges::Int = 200_000
+#     max_score_entries::Int = 2_000_000
+#     max_saddle_columns::Int = 128  # Accepted for older configurations.
+#     max_vectors::Int = 128
+#     max_training_points::Int = 5000
+# end
+
 Base.@kwdef struct RobustPlannerOptions
     gap_tolerance::Float64 = 1e-5
-    max_iterations::Int = 10_000
+    max_iterations::Int = Int(typemax(Cint))  # HiGHS accepts a C integer
     dual_step_scale::Float64 = 1.0
-    max_hypotheses::Int = 5000
-    max_supports::Int = 1000
-    max_cached_actions::Int = 6000
-    max_cached_rows::Int = 50_000
-    max_edges::Int = 50_000
-    max_total_edges::Int = 200_000
-    max_score_entries::Int = 2_000_000
-    max_saddle_columns::Int = 128
-    max_vectors::Int = 128
-    max_training_points::Int = 5000
+    max_hypotheses::Int = typemax(Int)
+    max_supports::Int = typemax(Int)
+    max_cached_actions::Int = typemax(Int)
+    max_cached_rows::Int = typemax(Int)
+    max_edges::Int = typemax(Int)
+    max_total_edges::Int = typemax(Int)
+    max_score_entries::Int = typemax(Int)
+    max_saddle_columns::Int = typemax(Int)
+    max_vectors::Int = typemax(Int)
+    max_training_points::Int = typemax(Int)
 end
 
-"""An immutable continuation coefficient vector on one full-hyperstate support."""
-struct RobustContinuation
+"""An immutable alpha vector on one full-hyperstate support."""
+struct RobustAlphaVector
     stage::Int
     support::Tuple
     coefficients::Tuple{Vararg{Float64}}
     action::Union{Nothing,Int}
 end
 
+const RobustContinuation = RobustAlphaVector  # Existing public type name.
+
 struct PreparedRobustAction
     support::Tuple
     action::Int
     parents::Vector{AdaptiveState}
     ranges::Vector{UnitRange{Int}}
-    hdrs::Vector{Union{Nothing,DirichletHDR}}
+    row_sets::Vector{Union{Nothing,TransitionUncertainty}}
     children::Vector{BeliefHyperstate}
     rewards::Vector{Float64}
     log_likelihoods::Matrix{Float64}
@@ -45,15 +63,14 @@ struct PreparedRobustAction
 end
 
 """
-Finite continuation approximation of the paper's V_n(b), n=0,...,horizon.
+Finite alpha-vector approximation of the paper's V_n(b), n=0,...,horizon.
 `value(vf,b,n)` evaluates max_alpha sum_s b(s)*alpha(s), with V_N=0.
-The baseline is an always-rotate policy (reward -1 until the horizon); last-step
-collections include all valid actions. Earlier collections improve at supplied
-planning beliefs through `fit_value_function!`. No belief particles are used.
+Each stage stores the union of winning alpha vectors at its training beliefs.
+The horizon has a single zero vector on each support.
 
-The model, calibration settings, and internal caches are read-only after creation.
-`seed` restarts calibration for each count row, making thresholds reproducible
-and independent of cache traversal order. A backup never resamples a threshold.
+Select `uncertainty=:cdf` (default) or `:pdf`. PDF calibration restarts at `seed`
+for each count row. The model, settings, and caches are read-only after creation.
+`planning_particles=K` keeps the K most probable hyperstates in each hypothetical posterior.
 """
 mutable struct RobustValueFunction
     pomdp::DroneSurveillancePOMDP
@@ -61,19 +78,21 @@ mutable struct RobustValueFunction
     epsilon::Float64
     n_samples::Int
     seed::Int
+    uncertainty::Symbol
+    planning_particles::Union{Nothing,Int}
     options::RobustPlannerOptions
     _signature::Tuple
-    _families::Dict{Tuple{Int,Vector{BeliefHyperstate}},Vector{RobustContinuation}}
-    _last_complete::Set{Vector{BeliefHyperstate}}
-    _hdrs::Dict{Tuple{BeliefHyperstate,Int},DirichletHDR}
+    _families::Dict{Tuple{Int,Vector{BeliefHyperstate}},Vector{RobustAlphaVector}}
+    _row_sets::Dict{Tuple{BeliefHyperstate,Int},TransitionUncertainty}
     _actions::Dict{Tuple{Tuple,Int,Bool},PreparedRobustAction}
-    _immediate::Dict{Tuple{BeliefHyperstate,Int},HDRRowMinimum}
+    _child_supports::Dict{Tuple{ExactAdaptiveBelief,Int},Vector{Tuple}}
+    _immediate::Dict{Tuple{BeliefHyperstate,Int},PrimalRowMinimum}
 end
 
 Base.show(io::IO, vf::RobustValueFunction) = print(io, "RobustValueFunction(horizon=",vf.horizon,
-    ", supports=",length(vf._families),", cached_rows=",length(vf._hdrs),", approximation=:finite_continuations)")
+    ", uncertainty=",vf.uncertainty,", supports=",length(vf._families),", cached_rows=",length(vf._row_sets),", approximation=:finite_continuations)")
 Base.show(io::IO, ::MIME"text/plain", vf::RobustValueFunction) = show(io,vf)
-Base.show(io::IO, a::RobustContinuation) = print(io,"RobustContinuation(stage=",a.stage,
+Base.show(io::IO, a::RobustAlphaVector) = print(io,"RobustAlphaVector(stage=",a.stage,
     ", hypotheses=",length(a.support),", action=",a.action,")")
 
 planning_model_signature(p) = (p.size, p.region_A, p.region_B, p.initial_heading,
@@ -81,10 +100,17 @@ planning_model_signature(p) = (p.size, p.region_A, p.region_B, p.initial_heading
 
 function RobustValueFunction(pomdp::DroneSurveillancePOMDP; horizon::Integer,
                               epsilon::Real, n_samples::Integer=K, seed::Integer=42,
+                              uncertainty::Symbol=:cdf,
+                              planning_particles::Union{Nothing,Integer}=nothing,
                               options::RobustPlannerOptions=RobustPlannerOptions())
     horizon >= 0 || throw(ArgumentError("planning horizon must be nonnegative"))
     seed >= 0 || throw(ArgumentError("calibration seed must be nonnegative"))
-    check_hdr_settings(epsilon, n_samples)
+    planning_particles === nothing || 0 < planning_particles <= typemax(Int) ||
+        throw(ArgumentError("planning_particles must be positive and fit in Int"))
+    budget = planning_particles === nothing ? nothing : Int(planning_particles)
+    check_uncertainty_method(uncertainty)
+    isfinite(epsilon) && 0 < Float64(epsilon) < 1 || throw(ArgumentError("epsilon must be strictly between 0 and 1"))
+    uncertainty == :pdf && check_hdr_settings(epsilon, n_samples)
     isfinite(discount(pomdp)) && 0 <= discount(pomdp) <= 1 ||
         throw(ArgumentError("planning discount must lie in [0,1]"))
     isfinite(options.gap_tolerance) && options.gap_tolerance > 0 ||
@@ -97,16 +123,19 @@ function RobustValueFunction(pomdp::DroneSurveillancePOMDP; horizon::Integer,
         getfield(options, field) > 0 || throw(ArgumentError("$field must be positive"))
     end
     return RobustValueFunction(pomdp, Int(horizon), Float64(epsilon), Int(n_samples),
-        Int(seed), options, (planning_model_signature(pomdp),Int(horizon),Float64(epsilon),Int(n_samples),Int(seed),options),
-        Dict{Tuple{Int,Vector{BeliefHyperstate}},Vector{RobustContinuation}}(), Set{Vector{BeliefHyperstate}}(),
-        Dict{Tuple{BeliefHyperstate,Int},DirichletHDR}(),
+        Int(seed), uncertainty, budget, options,
+        (planning_model_signature(pomdp),Int(horizon),Float64(epsilon),Int(n_samples),Int(seed),uncertainty,budget,options),
+        Dict{Tuple{Int,Vector{BeliefHyperstate}},Vector{RobustAlphaVector}}(),
+        Dict{Tuple{BeliefHyperstate,Int},TransitionUncertainty}(),
         Dict{Tuple{Tuple,Int,Bool},PreparedRobustAction}(),
-        Dict{Tuple{BeliefHyperstate,Int},HDRRowMinimum}())
+        Dict{Tuple{ExactAdaptiveBelief,Int},Vector{Tuple}}(),
+        Dict{Tuple{BeliefHyperstate,Int},PrimalRowMinimum}())
 end
 
 function check_planning_stage(vf, n)
-    (planning_model_signature(vf.pomdp),vf.horizon,vf.epsilon,vf.n_samples,vf.seed,vf.options) == vf._signature ||
-        throw(RobustPlanningError(:stale_model, "model/calibration settings changed; construct a new value function and HDR caches"))
+    (planning_model_signature(vf.pomdp),vf.horizon,vf.epsilon,vf.n_samples,vf.seed,vf.uncertainty,
+        vf.planning_particles,vf.options) == vf._signature ||
+        throw(RobustPlanningError(:stale_model, "model or uncertainty settings changed; construct a new value function"))
     n isa Integer && 0 <= n <= vf.horizon || throw(ArgumentError("stage must lie in 0:horizon"))
     return nothing
 end
@@ -134,12 +163,16 @@ function support_belief(vf, states)
     return ExactAdaptiveBelief(masses, Val(:logmass))
 end
 
-function planning_hdr!(vf, parent, action)
-    !haskey(vf._hdrs,(parent,action)) && length(vf._hdrs) >= vf.options.max_cached_rows &&
+function planning_row_set!(vf, parent, action)
+    !haskey(vf._row_sets,(parent,action)) && length(vf._row_sets) >= vf.options.max_cached_rows &&
         throw(RobustPlanningError(:resource,"max_cached_rows reached"))
-    return get!(vf._hdrs, (parent, action)) do
-        build_row_hdr(vf.pomdp, thaw_hyperstate(parent), action; epsilon=vf.epsilon,
-                      n_samples=vf.n_samples, rng=MersenneTwister(vf.seed))
+    return get!(vf._row_sets, (parent, action)) do
+        state = thaw_hyperstate(parent)
+        if vf.uncertainty == :cdf
+            return build_row_cdf(vf.pomdp, state, action; epsilon=vf.epsilon)
+        end
+        return build_row_hdr(vf.pomdp, state, action; epsilon=vf.epsilon,
+                             n_samples=vf.n_samples, rng=MersenneTwister(vf.seed))
     end
 end
 
@@ -152,13 +185,12 @@ function prepare_robust_action!(vf, states, action; need_observations::Bool=true
         throw(ArgumentError("action is unavailable for this belief support"))
     parents = AdaptiveState[thaw_hyperstate(s) for s in states]
     ranges = UnitRange{Int}[]
-    hdrs = Union{Nothing,DirichletHDR}[]
+    row_sets = Union{Nothing,TransitionUncertainty}[]
     children = BeliefHyperstate[]
     rewards = Float64[]
     for (key, s) in zip(states, parents)
         first_index = length(children) + 1
-        # Support/count expansion does not require HDR calibration. Check its
-        # resource cost before constructing potentially thousands of HDRs.
+        # Check the cost of support expansion before building row sets.
         successors = feasible_successors(vf.pomdp,s.config,s.mode,action)
         length(children) + length(successors) <= vf.options.max_edges ||
             throw(RobustPlanningError(:resource, "action expansion exceeds max_edges"))
@@ -199,115 +231,109 @@ function prepare_robust_action!(vf, states, action; need_observations::Bool=true
             push!(next_supports,next)
         end
     else
-        # V_N=0: the final decision needs only immediate rewards and HDR rows.
+        # V_N=0: the final decision needs only immediate rewards and row sets.
         observations = DSObservation[]
         logs = zeros(length(children),0)
         next_supports = Tuple[]
     end
     for (key,s) in zip(states,parents)
-        push!(hdrs,is_terminal(s) ? nothing : planning_hdr!(vf,key,action))
+        push!(row_sets,is_terminal(s) ? nothing : planning_row_set!(vf,key,action))
     end
-    prepared = PreparedRobustAction(states, Int(action), parents, ranges, hdrs,
+    prepared = PreparedRobustAction(states, Int(action), parents, ranges, row_sets,
                                    children, rewards, logs, observations, next_supports)
     vf._actions[cache_key] = prepared
     return prepared
-end
-
-function planner_row_minimum(vf, prepared, i, coefficients)
-    hdr = prepared.hdrs[i]
-    hdr === nothing && return nothing
-    key = (prepared.support[i], prepared.action)
-    immediate = coefficients == prepared.rewards[prepared.ranges[i]]
-    immediate && haskey(vf._immediate, key) && return vf._immediate[key]
-    result = minimize_hdr_row(hdr, coefficients; log_atol=1e-8,
-        objective_atol=min(1e-10, vf.options.gap_tolerance * 1e-3), objective_rtol=1e-12)
-    immediate && (vf._immediate[key] = result)
-    return result
 end
 
 function planner_immediate_minimum!(vf, parent::BeliefHyperstate, action)
     parent.outcome == ACTIVE_STATE || return nothing
     key = (parent, Int(action))
     return get!(vf._immediate, key) do
-        hdr = planning_hdr!(vf, parent, action)
+        set = planning_row_set!(vf, parent, action)
         source = thaw_hyperstate(parent)
         # At the final decision V_N=0. Rewards do not depend on destination
         # counts, so neither count-history children nor an action/observation
         # cache is needed. Reuse each row minimum across overlapping supports.
         coefficients = [adaptive_reward(vf.pomdp, source, action,
                             adaptive_state(vf.pomdp, rp, mp))
-                        for (rp, mp) in hdr.successors]
-        minimize_hdr_row(hdr, coefficients; log_atol=1e-8,
-            objective_atol=min(1e-10, vf.options.gap_tolerance * 1e-3), objective_rtol=1e-12)
+                        for (rp, mp) in set.successors]
+        set isa DirichletHDR ? primal_hdr_reward_minimum(set, coefficients) : minimize_cdf_row(set, coefficients)
     end
 end
 
-function add_planning_continuation!(vf, continuation::RobustContinuation)
-    key = (continuation.stage, collect(BeliefHyperstate, continuation.support))
-    family = vf._families[key]
-    # Componentwise dominance is safe on this same support and stage.
-    any(a -> all(a.coefficients[i] >= continuation.coefficients[i]
-                 for i in eachindex(continuation.coefficients)), family) && return false
-    keep = [a for a in family if !all(continuation.coefficients[i] >= a.coefficients[i]
-                                    for i in eachindex(continuation.coefficients))]
-    length(keep) < vf.options.max_vectors ||
-        throw(RobustPlanningError(:resource, "max_vectors reached; no continuation was silently dropped"))
-    push!(keep, continuation)
-    vf._families[key] = keep
-    return true
+function alpha_family(vf, states, n)
+    if n == vf.horizon || all(s -> s.outcome != ACTIVE_STATE, states)
+        return [RobustAlphaVector(n, states, Tuple(0.0 for _ in states), nothing)]
+    end
+    return get(vf._families, (Int(n), collect(BeliefHyperstate,states)), nothing)
 end
 
-function continuation_family!(vf, states, n)
-    @nospecialize states
-    # Private vector snapshots are read-only cache keys. Their fixed type
-    # avoids compiling dictionary lookups and iteration for every tuple length.
-    state_vector = collect(BeliefHyperstate, states)
-    key = (Int(n), state_vector)
-    if !haskey(vf._families, key)
-        length(vf._families) < vf.options.max_supports ||
-            throw(RobustPlanningError(:resource, "max_supports reached"))
-        # A fixed rotate-clockwise policy is always feasible for active cells,
-        # never collides/reaches a different cell, and costs -1 per action.
-        remaining = vf.horizon - n
-        gamma = discount(vf.pomdp)
-        baseline = remaining == 0 ? 0.0 : gamma == 1 ? -Float64(remaining) :
-                   expm1(remaining * log(gamma)) / (1-gamma)
-        coefficients = Tuple(s.outcome == ACTIVE_STATE ? baseline : 0.0 for s in state_vector)
-        active = any(s -> s.outcome == ACTIVE_STATE, state_vector)
-        vf._families[key] = [RobustContinuation(n, states, coefficients, remaining == 0 || !active ? nothing : 5)]
-    end
-    if n == vf.horizon-1 && !(state_vector in vf._last_complete)
-        for a in actions(vf.pomdp, support_belief(vf, state_vector))
-            coefficients = Float64[]
-            for parent in state_vector
-                result = planner_immediate_minimum!(vf, parent, a)
-                push!(coefficients, result === nothing ? 0.0 : result.objective_lower_bound)
-            end
-            add_planning_continuation!(vf, RobustContinuation(n, states, Tuple(coefficients), a))
-        end
-        push!(vf._last_complete, state_vector)
-    end
-    return vf._families[key]
-end
-
-"""Evaluate the current finite continuation approximation; no true state input."""
+"""Evaluate fitted alpha vectors, fitting from this belief if its support is new."""
 function POMDPs.value(vf::RobustValueFunction, b::ExactAdaptiveBelief, n::Integer)
-    check_planning_stage(vf, n)
-    states = planning_support(vf, b)
-    family = continuation_family!(vf, states, n)
-    weights = planning_weights(b, states)
-    return maximum(sum(weights .* a.coefficients) for a in family)
+    check_planning_stage(vf,n)
+    states = planning_support(vf,b)
+    family = alpha_family(vf,states,n)
+    if family === nothing
+        return fit_value_function!(vf,b;stage=n).root_decision.value
+    end
+    weights = planning_weights(b,states)
+    return maximum(dot(weights, collect(alpha.coefficients)) for alpha in family)
+end
+
+function most_probable_masses(masses, budget)
+    length(masses) <= budget && return masses
+    # Compare unnormalized log masses; all share the same normalization constant.
+    retained = partialsort!(collect(keys(masses)),1:budget; lt=(a,b) ->
+        masses[a] == masses[b] ? isless(planning_key_order(a),planning_key_order(b)) : masses[a] > masses[b])
+    return Dict(s => masses[s] for s in retained)
+end
+
+"""BA-POMDP training posteriors for each possible observation of a prepared action."""
+function bayesian_training_beliefs(pomdp, b, prepared; particles=nothing)
+    # The prepared children already carry the count increment for their branch.
+    log_prediction = Vector{Float64}(undef, length(prepared.children))
+    for (i, parent) in enumerate(prepared.parents)
+        edges = prepared.ranges[i]
+        log_prior = b._logprobs[prepared.support[i]]
+        if is_terminal(parent)
+            log_prediction[only(edges)] = log_prior
+        else
+            row = posterior_predictive_row(pomdp, parent, prepared.action)
+            log_prediction[edges] .= log_prior .+ log.(row.probabilities)
+        end
+    end
+
+    return Iterators.map(eachindex(prepared.observations)) do z
+        masses = Dict{BeliefHyperstate,Float64}()
+        for (edge, child) in enumerate(prepared.children)
+            log_likelihood = prepared.log_likelihoods[edge,z]
+            log_likelihood == -Inf && continue
+            mass = log_prediction[edge] + log_likelihood
+            masses[child] = belief_logadd(get(masses, child, -Inf), mass)
+        end
+        retained = particles === nothing ? masses : most_probable_masses(masses,particles)
+        return ExactAdaptiveBelief(retained, Val(:logmass))
+    end
+end
+
+function planning_child_supports!(vf, b, prepared)
+    vf.planning_particles === nothing && return prepared.next_supports
+    return get!(vf._child_supports,(b,prepared.action)) do
+        Tuple[planning_support(keys(child._logprobs)) for child in
+              bayesian_training_beliefs(vf.pomdp,b,prepared;particles=vf.planning_particles)]
+    end
 end
 
 """
-Improve finite value layers backward at explicit planning beliefs, or expand from
-an initial belief under explicitly chosen HDR-mode rows (`expand=true`). Mode
-rows generate training points only; action backups still minimize over HDRs.
-All structurally possible observations are enumerated with the exact updater.
+With `expand=true`, generate planning beliefs from each hypothesis's Dirichlet
+posterior predictive row and condition on every structurally possible observation.
+Fit value layers backward at these points using the configured robust action backups.
 Resource limits raise errors rather than prune beliefs, horizons, or vectors.
+An optional `belief_progress` callback receives progress for each generated layer.
 """
 function fit_value_function!(vf::RobustValueFunction, initial::ExactAdaptiveBelief;
-                             stage::Integer=0, expand::Bool=true, sweeps::Integer=1)
+                             stage::Integer=0, expand::Bool=true, sweeps::Integer=1,
+                             belief_progress=nothing)
     check_planning_stage(vf, stage)
     sweeps > 0 || throw(ArgumentError("sweeps must be positive"))
     points = Dict{Int,Vector{ExactAdaptiveBelief}}(Int(stage) => [initial])
@@ -319,28 +345,45 @@ function fit_value_function!(vf::RobustValueFunction, initial::ExactAdaptiveBeli
     seen = Set{Tuple{Int,Dict{BeliefHyperstate,Float64}}}()
     push!(seen, (Int(stage), initial._logprobs))
     if expand
-        for n in stage:vf.horizon-2
-            for b in get(points, n, ExactAdaptiveBelief[]), a in actions(vf.pomdp, b)
+        max_depth = vf.horizon - 1
+        for n in stage:max_depth-1
+            depth = Int(n+1)
+            parents = get(points, n, ExactAdaptiveBelief[])
+            total_parents = length(parents)
+            previous_total = length(seen)
+            last_report = time_ns()
+            if belief_progress !== nothing
+                belief_progress((; status=:started, depth,max_depth, total_parents,
+                    processed_parents=0, generated_beliefs=0))
+            end
+            for (i,b) in enumerate(parents)
                 states = planning_support(vf,b)
-                prepared = prepare_robust_action!(vf, states, a)
-                rows = Dict{AdaptiveState,SelectedTransitionRow}()
-                for i in eachindex(states)
-                    hdr = prepared.hdrs[i]
-                    hdr === nothing && continue
-                    d = hdr.distribution.alpha .- 1
-                    theta = d ./ sum(d)
-                    rows[prepared.parents[i]] = SelectedTransitionRow(theta, hdr)
+                for a in actions(vf.pomdp,b)
+                    prepared = prepare_robust_action!(vf,states,a)
+                    child_supports = vf.planning_particles === nothing ? nothing : Tuple[]
+                    for next in bayesian_training_beliefs(vf.pomdp,b,prepared;particles=vf.planning_particles)
+                        child_supports === nothing || push!(child_supports,planning_support(keys(next._logprobs)))
+                        signature = (depth,next._logprobs)
+                        if !(signature in seen)
+                            length(seen) < vf.options.max_training_points ||
+                                throw(RobustPlanningError(:resource, "max_training_points reached"))
+                            push!(seen,signature)
+                            push!(get!(points,depth,ExactAdaptiveBelief[]),next)
+                        end
+                        if belief_progress !== nothing && time_ns()-last_report >= 10_000_000_000
+                            belief_progress((; status=:running, depth,max_depth,total_parents,
+                                processed_parents=i-1, generated_beliefs=length(seen)-previous_total))
+                            last_report = time_ns()
+                        end
+                    end
+                    if child_supports !== nothing
+                        vf._child_supports[(b,a)] = child_supports
+                    end
                 end
-                selected = BeliefTransitionRows(vf.pomdp, b, a, rows)
-                for o in prepared.observations
-                    next = exact_belief_update(vf.pomdp, b, a, o, selected)
-                    signature = (Int(n+1), next._logprobs)
-                    signature in seen && continue
-                    length(seen) < vf.options.max_training_points ||
-                        throw(RobustPlanningError(:resource, "max_training_points reached"))
-                    push!(seen, signature)
-                    push!(get!(points, Int(n+1), ExactAdaptiveBelief[]), next)
-                end
+            end
+            if belief_progress !== nothing
+                belief_progress((; status=:completed, depth,max_depth,total_parents,
+                    processed_parents=total_parents, generated_beliefs=length(seen)-previous_total))
             end
         end
     end
@@ -358,20 +401,16 @@ function fit_value_function!(vf::RobustValueFunction, points::AbstractDict; swee
         check_planning_stage(vf,n)
     end
     updates = 0
-    for _ in 1:sweeps, n in sort!(collect(keys(points)); rev=true), b in points[n]
-        states = planning_support(vf,b)
-        continuation_family!(vf, states, n)
-        n == vf.horizon && continue
-        # The final decision layer already contains every valid action's
-        # row-wise robust immediate-reward vector. Further point backups cannot
-        # improve that collection; avoid repeating them for each observation's
-        # different weights on the same support.
-        n == vf.horizon-1 && continue
-        decision = robust_decision(vf.pomdp, b, n, vf)
-        for result in decision.action_results
-            updates += add_planning_continuation!(vf, result.continuation)
-        end
+    stages = sort!([n for n in keys(points) if n < vf.horizon]; rev=true)
+    root_stage = minimum((n for n in stages if !isempty(points[n])); init=vf.horizon)
+    root = Ref{RobustDecision}()
+    for sweep in 1:sweeps, n in stages
+        # Preserve the root action diagnostics for the policy's real decision.
+        capture_root = sweep == sweeps && n == root_stage
+        stage_result = RobustPBVIBackup(vf,n,points[n];first_decision=capture_root ? root : nothing)
+        updates += sum(length,values(stage_result.Gamma);init=0)
     end
     return (; value_function=vf, points=sum(length(bs) for bs in values(points); init=0),
-             updates, sweeps=Int(sweeps), approximation=:finite_continuations)
+             updates, sweeps=Int(sweeps), approximation=:finite_continuations,
+             root_decision=isassigned(root) ? root[] : nothing)
 end

@@ -1,0 +1,7 @@
+Checkpoint taken before the hidden-goal reach–avoid experiment.
+workspace.tar.gz contains the then-current source, tests, config, tracked files, and local Julia manifests.
+The archive preserves uncommitted source and config changes. Existing untracked simulation outputs are stored in their original directories.
+To restore, extract the archive at the repository root and remove the two experiment files that did not exist at the checkpoint:
+  src/adaptive/search_cutoff.jl
+  test/test_hidden_goal_search.jl
+baseline-console.log and baseline-timing.json are from the checkpoint version, run with seed 42 and the forced Right fault at step 3.

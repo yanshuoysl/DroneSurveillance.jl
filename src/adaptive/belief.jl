@@ -1,4 +1,4 @@
-# Exact finite-support filtering conditional on explicitly selected HDR rows.
+# Exact finite-support filtering conditional on explicitly selected transition rows.
 
 # Immutable keys protect stored hypotheses from mutable DirichletCounts dictionaries.
 struct BeliefHyperstate
@@ -140,10 +140,10 @@ function require_belief_action(pomdp, b, a::Integer)
 end
 
 """
-    SelectedTransitionRow(theta, hdr)
+    SelectedTransitionRow(theta, uncertainty_set)
 
-An immutable snapshot of an explicitly chosen row and its HDR. Theta follows
-hdr.successors order. Construction does not optimize or select a model. The
+An immutable snapshot of an explicitly chosen row and its uncertainty set. Theta
+follows successor order. Construction does not optimize or select a model. The
 parent-specific support and count checks occur when preparing/applying rows.
 """
 struct SelectedTransitionRow
@@ -151,8 +151,9 @@ struct SelectedTransitionRow
     successors::Tuple{Vararg{Tuple{DSState,FaultMode}}}
     alpha::Tuple{Vararg{Float64}}
     epsilon::Float64
-    n_samples::Int
-    tau::Float64
+    n_samples::Union{Nothing,Int}
+    tau::Union{Nothing,Float64}
+    bounds::Union{Nothing,Tuple{Tuple{Vararg{Float64}},Tuple{Vararg{Float64}}}}
 
     function SelectedTransitionRow(theta::AbstractVector{<:Real}, hdr::DirichletHDR)
         probabilities = transition_probabilities(theta, length(hdr.successors))
@@ -160,11 +161,24 @@ struct SelectedTransitionRow
         isfinite(hdr.tau) && hdr.tau > 0 || throw(ArgumentError("invalid HDR threshold"))
         contains(hdr, probabilities) || throw(ArgumentError("row is outside its HDR"))
         return new(Tuple(probabilities), Tuple(hdr.successors),
-                   Tuple(Float64.(hdr.distribution.alpha)), hdr.epsilon, hdr.n_samples, hdr.tau)
+                   Tuple(Float64.(hdr.distribution.alpha)), hdr.epsilon, hdr.n_samples, hdr.tau, nothing)
+    end
+
+    function SelectedTransitionRow(theta::AbstractVector{<:Real}, set::CDFTransitionRegion)
+        region = set.region
+        length(theta) == length(set.successors) == length(region.phi) ||
+            throw(ArgumentError("wrong number of CDF transition probabilities"))
+        probabilities = checked_cdf_probabilities(theta, region.lower, region.upper)
+        return new(Tuple(probabilities), Tuple(set.successors), Tuple(region.phi), region.epsilon,
+                   nothing, nothing, (Tuple(region.lower), Tuple(region.upper)))
     end
 end
 
 function selected_physical_transition(pomdp, s, a, row::SelectedTransitionRow)
+    if row.bounds !== nothing
+        transition_source(pomdp, s, a)
+        return cdf_physical_transition(pomdp, s, a, row.theta, row.successors, row.alpha, row.bounds...)
+    end
     hdr = DirichletHDR(hdr_distribution(collect(row.alpha)), collect(row.successors),
                        row.epsilon, row.n_samples, row.tau)
     return locomotion_mode_transition(pomdp, s, a, collect(row.theta); hdr=hdr)
@@ -176,7 +190,7 @@ end
 Bind an explicitly selected model to a complete prior belief and action. `rows`
 maps every active parent AdaptiveState to a SelectedTransitionRow; omit terminal
 parents. Missing/extra parents, invalid boundaries, stale counts and unrelated
-HDRs are rejected. Immutable snapshots protect selections from caller mutation.
+row sets are rejected. Immutable snapshots protect selections from caller mutation.
 Prepare this before the real observation; this type neither receives an
 observation nor chooses a worst-case row. Internal fields are read-only.
 """
@@ -233,7 +247,7 @@ end
 """
     exact_belief_update(pomdp, b, a, o, selected_rows; return_info=false)
 
-Exact successor enumeration conditional on the explicitly supplied HDR-validated
+Exact successor enumeration conditional on the explicitly supplied validated
 model. Accumulate b(s)*theta_s[j]*O(o|s',a) for every feasible branch, increment
 its own count once, merge identical FULL hyperstates, and normalize. Terminal
 absorption preserves counts. Previous states are replaced, not appended.

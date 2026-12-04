@@ -1,0 +1,32 @@
+[experiment]
+episodes = 100
+
+[planning]
+simulations = 384
+lookahead = 10
+seed = 1
+uncertainty = "cdf"
+epsilon = 0.05 # 95% credible region per transition row
+# exploration = 1.4142135623730951 # Default is sqrt(2).
+# pdf_samples = 512 # Used only with uncertainty = "pdf".
+
+[filtering]
+particles = 128 # Omit for exact filtering.
+
+[simulation]
+episode_horizon = 150
+seed = 42
+
+[faults]
+max_faults = 2
+# Omit both arrays to sample the fault schedule.
+#steps = [3]
+#actions = [4] # Forward 1, backward 2, left 3, right 4, clockwise 5, counterclockwise 6.
+
+[timing]
+profile_components = false # Detailed component timings. Episode wall time is always recorded.
+
+[output]
+directory = "../test/output/barpomcp_episode" # Relative to this config file.
+generate_gif = true
+# generate_jpgs = true # Defaults to generate_gif.

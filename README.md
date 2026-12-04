@@ -86,9 +86,10 @@ state enumeration and deterministic `POMDPs.transition` have been removed from
 the AR module. Select an explicit learned row or use the physical fault runner;
 there is no implicit model attached to `POMDPs.transition`.
 
-Goal entry earns +100, boundary/obstacle collision earns -100, and other active
-steps earn -1. Goal and collision terminate the episode. All six actions are
-available at every nonterminal pose and belief; boundary risks affect their values.
+Goal entry earns +1, collision earns -1, and other moves earn 0. Goal and
+collision end the episode. With unit discount, the expected episode return
+is the probability of safe goal entry minus the probability of collision,
+both by the episode horizon.
 The separate original `DroneSurveillance` package is unchanged.
 
 By default the known map has two randomly placed obstacles, excluding start and
@@ -154,26 +155,54 @@ pomdp = DroneSurveillancePOMDP(camera=camera)
 Position, heading, mode, and count history are not directly reported by the
 camera. The renderer shows physical truth for evaluation only.
 
+For BAR-POMCP tree search, edit `config/bar_pomcp.toml` and run the example.
+The runner loads this file by default. Pass `--config PATH` to use another file.
+Both examples use the same default 5×5 map, with start at `(1,1)`, goal at
+`(5,5)`, and an obstacle at `(3,5)`. Their shipped configs schedule a
+right-move fault at step 3.
+The planning seed controls tree search, and the simulation seed controls physical faults and observations.
+BAR-POMCP earns `+1` on entering the goal, `-1` on hitting an obstacle or crossing
+the boundary, and `0` on other moves. A timeout adds zero reward.
+Each BAR-POMCP run saves its GIF, step JPGs, episode log, rewards, timing, and console
+log in a new subdirectory under `[output].directory`. The path is relative to the TOML file.
+
+```sh
+julia --project=. examples/run_bar_pomcp.jl
+```
+
 After reviewing `src/DroneSurveillanceAdaptive.jl`, the complete robust example is:
 
 ```sh
 julia --project=. -e 'using Pkg; Pkg.instantiate()'
-julia --project=. examples/run_adaptive.jl 42 2
+julia --project=. examples/run_adaptive.jl --config config/bar_pomdp.toml
 ```
 
-Arguments are seed, episode H, output root, and N_f, plus optional
+Edit `config/bar_pomdp.toml` to change simulation, planning, filtering, fault, or
+output settings. The runner also loads this file when invoked without arguments.
+Relative output paths are resolved from the config file's directory. The episode
+log records the resolved settings. BAR-POMDP defaults to `uncertainty = "cdf"`,
+which constructs marginal Beta bounds and solves the coupled action backup as an
+LP with HiGHS. Set `uncertainty = "pdf"` for the density HDR and primal row solver.
+Both use the same reward and continuation objective. `epsilon` is the per-row
+tail budget, and `pdf_samples` is optional and applies to PDF calibration.
+
+Set `particles` in `[planning]` to keep the most probable hyperstates in each
+hypothetical posterior. Omitting it enumerates the full posterior. The separate
+`[filtering]` particle budget applies after real observations.
+
+The positional interface accepts seed, episode H, output root, and N_f, plus optional
 `--lookahead L` (default 2), `--particles N`, `--fault_time_step T`, `--fault_type A`, `warmup=true|false`, and
 `tied_action_rdn=true|false` (both booleans default to false).
+Add `--uncertainty pdf` to select the density HDR when using positional arguments.
 The equivalent `--warmup=true` / `--warmup false` and
 `--tied_action_rdn=true` / `--tied_action_rdn true` forms are also accepted.
 Boolean values are case-insensitive (`True` and `False` work too).
-Each invocation creates a unique
-`run_seed42_H2_L2_<suffix>` folder inside `test/output`, independent of the current
-working directory. An explicit third argument changes the parent output root;
-the new run folder is still created inside it. The chosen folder is printed
-before fitting and returned as `result.output_directory`. The default H=2 example starts
-at the bottom-left cell (1,1), with goal (5,5) and a fixed obstacle at (3,5).
-H=2 is a short execution check: the goal requires at least eight successful moves.
+The checked-in config caps the episode at 30 steps and uses a two-step lookahead
+with 128 particles. It creates a unique `run_seed42_H30_L2_particles128_<suffix>`
+folder inside `test/output`. Set `output.directory` to choose a different parent
+folder. The runner prints the chosen folder before fitting and returns it as
+`result.output_directory`. The drone starts at (1,1), with goal (5,5) and a fixed
+obstacle at (3,5). Reaching the goal or an unsafe state can end the episode early.
 H controls physical execution and fault scheduling. L controls each local plan:
 `min(L, H - completed_steps)`. Before every new action, the explicit
 `RecedingHorizonRobustPolicy` fits a local finite-continuation approximation from
@@ -230,7 +259,7 @@ julia --project=. examples/run_adaptive.jl 42 30 --lookahead 2 --particles 128 t
 
 With `tied_action_rdn=false`, numerical ties retain the first action in ID order
 (Forward if all six tie). With `true`, the policy samples uniformly among
-actions tied for the best robust lower bound, using the existing tiny numerical
+actions tied for the highest robust action value, using the existing tiny numerical
 tolerance. It compares full-precision values, not the rounded chart labels;
 a unique best action is always selected. A separate RNG, seeded from the run
 seed, advances across decisions without changing the fault-schedule, observation,
@@ -345,9 +374,10 @@ no files or animation.
 Each run now saves `timing.json` alongside its other artifacts. Read
 `computation_seconds` for the sum of planning (including fitting and HDR/root
 solves), physical simulation/observation/reward, and belief-update wall times,
-minus Julia-reported residual compilation. Logging/diagnostic serialization,
-startup, model setup, warm-up, reward plotting and GIF generation are outside
-these timers. Garbage collection and normal runtime overhead within the phases
+minus Julia-reported residual compilation. Live belief-generation progress is
+included in planning time. Logging between phases, startup, model setup,
+warm-up, reward plotting and GIF generation are outside these timers. Garbage
+collection and normal runtime overhead within the phases
 remain included. This is a compilation-adjusted elapsed-time estimate, not CPU
 time or a claim of cycle-exact compiler accounting. Julia >= 1.11 reports the
 compilation counters; older versions save `null` for the adjusted computation
@@ -363,7 +393,7 @@ Warm-up defaults to false and residual compilation is still reported. Set it
 explicitly on the command line, anywhere among the arguments:
 
 ```sh
-julia --project=. examples/run_adaptive.jl 42 30 --lookahead 2 --particles 128 warmup=false
+julia --project=. examples/run_adaptive.jl 42 30 --lookahead 2 --particles 128 --uncertainty pdf warmup=false
 ```
 
 Use `warmup=true` to enable the replay. These named options do not consume the
@@ -400,22 +430,20 @@ julia --startup-file=no --project=test -e 'include("examples/render_adaptive_log
 Pass `filename` and `jpg_directory` to that function to select new output paths
 when the default chart files already exist.
 
-### Verified 30-step particle run
+### Running with a 30-step particle budget
 
 The exact belief remains the default. For a bounded run, explicitly enable the
 particle approximation approved for the 30-step experiment:
 
 ```sh
-julia --project=. examples/run_adaptive.jl 42 30 --lookahead 1 --particles 128
+julia --project=. examples/run_adaptive.jl 42 30 --lookahead 1 --particles 128 --uncertainty pdf
 ```
 
 This separates episode H=30, lookahead L=1, and a budget of 128 retained weighted
 mode/count histories. A fresh run directory contains the log, reward CSV, SVG
-chart and GIF automatically. The seed-42 validation completed all 30 actions,
-with total reward -30 and horizon termination; the goal was not reached. It
-started at (1,1), froze the left action at step 7, and ended at (2,5), heading east.
-A short lookahead with zero terminal value is a planning approximation and does
-not guarantee navigation to a distant goal.
+chart and GIF automatically. The total reward is +1 for safe goal entry,
+-1 for collision, or 0 for timeout. The configured tie rule determines which
+action the planner chooses when every action has zero value in the window.
 
 The filter first enumerates b*theta*O from the retained support using the SAME
 prepared worst-case rows, then samples mode/count histories within configuration
@@ -438,22 +466,20 @@ expanded support and retained support. Detailed branch records mark whether a
 child survived compression. Larger L still costs more and can reach planning
 resource caps.
 
-The final planning layer uses independent HDR row minima directly because its
+The final planning layer uses independent row minima directly because its
 continuation value is zero. This is the same one-step robust objective, with no
 observation-tree expansion. Longer-horizon backups retain their coupled solve.
-When fitting final-layer continuations, the planner caches row minima shared by
+When fitting final-layer alpha vectors, the planner caches row minima shared by
 overlapping supports without constructing or caching another generation of count
 histories. This avoids the redundant leaf action caches that could exhaust
 `max_total_edges` at L=2 even with 128 retained particles. The particle budget
 applies between real actions; hypothetical planning supports can still be larger,
 and the remaining planning resource limits still apply.
-Training-belief and continuation caches use keys whose types do not depend on
+Training-belief and alpha-vector caches use keys whose types do not depend on
 support size, avoiding excessive Julia compilation for large hypothetical beliefs.
 
-With these cache changes, a headless validation of seed 42, H=30, L=2,
-128 particles, and `warmup=false` reached the goal at step 8 with total reward 93
-under the default resource limits. H=30 is the maximum episode budget; reaching
-the goal ends the episode earlier. Reproduce it with the L=2 command above.
+The 30-step budget is the latest deadline for the physical episode. Reaching
+the goal or colliding ends it immediately, including on the last allowed move.
 
 ### Adaptive successor support and Dirichlet rows
 
@@ -470,8 +496,8 @@ probabilistic independence. No sideways slip or unintended rotation is included.
 state/belief is active. There is no intersection over hypothetical poses and no
 pose-dependent action mask. Outward commands have ordinary learned rows with
 both stay and unsafe-entry branches, just like obstacle-directed commands.
-Executed boundary crossings enter `UNSAFE_CONFIG`, earn -100, and terminate;
-a frozen command stays and costs -1. Terminal states and terminal-only beliefs
+Executed boundary crossings enter `UNSAFE_CONFIG` and end the episode. A frozen
+command stays active. Crossing earns -1 and staying earns 0. Terminal states and terminal-only beliefs
 have no further decisions. Use the robust policy's matching exact updater; the old DiscreteUpdater
 assumes a finite configuration state space and is incompatible with this model.
 
@@ -521,7 +547,7 @@ Run the support tests with `julia --project=. test/test_successors.jl`.
 
 ### Locomotion and mode dynamics
 
-The first AR-POMDP transition factor is a family of joint configuration/mode
+The first BAR-POMDP transition factor is a family of joint configuration/mode
 kernels indexed by an admissible row, not a fixed posterior-mean transition.
 For an active source, its flow is:
 
@@ -622,7 +648,7 @@ Run the focused checks with `julia --project=. test/test_row_minimization.jl`.
 ### Parameter-update transition
 
 `parameter_update_transition(pomdp, s, a, rp, mp)` implements the second factor
-of the AR-POMDP transition, conditioned on a feasible latent `(r,m,a,rp,mp)`.
+of the BAR-POMDP transition, conditioned on a feasible latent `(r,m,a,rp,mp)`.
 It returns a deterministic distribution over the full next count vector:
 probability 1 at `phi + delta(r,m,a,rp,mp)`, and 0 at every other count vector.
 
@@ -656,7 +682,7 @@ allowed and its count vector stays unchanged. Run the focused tests with
 
 The combined kernels use the separate parameter-update factor for each latent
 locomotion/mode successor. `adaptive_transition(pomdp, s, a)`
-is a Bayesian baseline, separate from the AR-POMDP's uncertain first factor.
+is the Bayesian baseline for the BAR-POMDP's first factor.
 It returns a distribution over next
 `AdaptiveState`s using the Dirichlet posterior predictive row. If
 `s = (r,m,phi)`, its transition probability for a feasible `(r′,m′)` is
@@ -683,7 +709,7 @@ The existing `robust_transition(pomdp, s, a, theta; hdr=hdr)` now delegates its
 first factor to `locomotion_mode_transition`, then applies
 `parameter_update_transition` to construct each full next hyperstate. The
 resulting probability is the physical pair probability multiplied by the
-deterministic parameter factor, exactly as in the AR-POMDP factorization.
+deterministic parameter factor in the BAR-POMDP factorization.
 
 Every branch owns a separate count snapshot, including stay and goal/unsafe
 entry branches. Goal/unsafe source states return an absorbing distribution with
@@ -762,20 +788,15 @@ to limit that growth. The focused checks reproduce the worked 14- and
 172-hyperstate examples with explicitly chosen uniform admissible rows:
 `julia --project=. test/test_exact_belief.jl`.
 
-### AR-POMDP transition reward
+### BAR-POMDP transition reward
 
-`adaptive_reward(pomdp, s, a, sp)` implements R(s,a,s') for augmented states:
-
-- +100 when an active source enters the goal;
-- -100 when an active source collides with an obstacle;
-- -1 otherwise, including ordinary movement, rotation, and staying in place;
-- 0 on an already terminal state's absorbing transition.
-
-The goal/collision rewards are the full transition rewards; no additional -1
-is added to them. A goal/collision reward is therefore paid only on entry. The
-numeric reward is independent of the Dirichlet counts and candidate transition
-row. It does not mutate either state's counts. The equivalent standard interface
-is `reward(pomdp, s::AdaptiveState, a, sp::AdaptiveState)`.
+The transition reward `adaptive_reward(pomdp, s, a, sp)` pays +1 on goal entry,
+-1 on obstacle or boundary collision, and 0 on other moves, including
+absorption. With unit discount, the expected return for a fixed policy and
+transition model is the probability of reaching the goal before collision
+minus the probability of colliding before goal entry, within the horizon.
+Actions can have negative values from collision risk even when the goal
+lies beyond the lookahead.
 
 ```julia
 using POMDPs: reward
@@ -785,15 +806,13 @@ a = ACTIONS_DICT[:move_right]
 rp, mp = DSState(pomdp.region_B, 0), NOMINAL_MODE
 parameters = parameter_update_transition(pomdp, s, a, rp, mp)
 sp = adaptive_state(pomdp, rp, mp, rand(parameters))
-@assert adaptive_reward(pomdp, s, a, sp) == 100.0
-@assert reward(pomdp, s, a, sp) == 100.0
+@assert adaptive_reward(pomdp, s, a, sp) == 1.0
+@assert reward(pomdp, s, a, sp) == 1.0
 @assert reward(pomdp, sp, a, sp) == 0.0
 ```
 
-Feasible unsafe entries include boundary crossings and obstacle collisions and
-receive -100. A stay before a boundary or obstacle receives -1,
-since no collision occurred. Inputs must be canonical and form a feasible
-configuration/mode transition. The AR module has no legacy occupancy reward. Run reward tests with `julia --project=. test/test_adaptive_reward.jl`.
+The reward requires canonical states and a feasible transition. Run the reward
+checks with `julia --project=. test/test_adaptive_reward.jl`.
 
 ### Finite-horizon robust value and action selection
 
@@ -812,29 +831,26 @@ assignment. Terminal beliefs have value zero. The horizon/stage is external to
 phi; entering the goal/collision increments the transition count once and later
 absorbing transitions preserve it.
 
-`RobustValueFunction` stores finite continuation collections for each stage and
+`RobustValueFunction` stores families of alpha vectors for each stage and
 complete hyperstate support. `value(vf,b,n)` evaluates their maximum weighted
 value. Coefficients are indexed by full `(r,m,phi)` snapshots. All six actions
 are evaluated over every hypothesis, including tiny masses, with boundary risk
-represented by unsafe transition rewards rather than action exclusion.
+represented by transitions to the absorbing collision state.
 Since learned HDR rows have positive probabilities, each observation's support
 is fixed during a backup; camera likelihood zeros determine its structural mask.
 Log likelihoods preserve this support even when probability views underflow.
 
-This is a **finite continuation approximation for planning**. The belief updater
-still performs exact enumeration. Every layer starts from a valid always-rotate
-policy lower bound, costing -1 per remaining action on active hypotheses. Last
-decision layers consider every admissible action and are complete up to the row
-solver's numerical tolerance. Earlier layers improve at representative beliefs
-through backward point-based fitting; no optimality claim is made for the full
-unrepresented belief space.
+The terminal stage uses a zero alpha vector. At each earlier stage the planner
+starts an empty family for each support and adds the winning action's alpha
+vector at each training belief. The resulting value function approximates values
+between training points.
 
 ```julia
 using POMDPs: value, action, updater, update
 
 pomdp = DroneSurveillancePOMDP(region_A=DSPos(4,5), obstacles=[DSPos(3,5)])
 b = ExactAdaptiveBelief(pomdp)
-vf = RobustValueFunction(pomdp; horizon=2, epsilon=0.1, n_samples=512, seed=42)
+vf = RobustValueFunction(pomdp; horizon=2, epsilon=0.1, uncertainty=:cdf, seed=42)
 report = fit_value_function!(vf, b) # planning calculations, no physical episode
 println(value(vf,b,0))
 decision = robust_decision(pomdp,b,0,vf)
@@ -848,25 +864,30 @@ a = action(policy,b) # also prepares the chosen model before the observation
 # policy.stage is then 1; phi is not used as a clock.
 ```
 
-For `fit_value_function!(vf,b; expand=true)`, explicit HDR-mode rows generate
-representative training beliefs. This is a point-generation choice, not a
-transition fallback in the optimization or real filter. Every structurally
-possible observation is enumerated with the pure exact updater. Alternatively,
-supply explicit points as `Dict(0 => [b0], 1 => [b1,b2], ...)`. Additional sweeps
-can enlarge earlier continuation collections. Componentwise dominated vectors on
-the same support/stage are removed without changing that collection's value.
+With `fit_value_function!(vf,b; expand=true)`, each hypothesis's Dirichlet
+posterior predictive row generates its child hypotheses. Conditioning on each
+possible camera observation gives the next training beliefs. Alternatively,
+supply explicit points as `Dict(0 => [b0], 1 => [b1,b2], ...)`.
 
-`backup_action(pomdp,b,a,n,vf)` freezes the next continuation collections and
-calibrated HDRs, then solves the action's inner minimum. Observation-specific
-dual mixtures form fixed row coefficients
-`v[s,j] = R(s,a,t_j) + gamma*sum_z O(z|t_j,a)*alpha_bar[z](t_j)`.
-The existing KKT/root routine minimizes every active row. Projected dual updates,
-feasible primal averaging, and a fully corrective finite-mixture master improve
-the saddle solution. The restricted master's log-barrier Newton calculation
-only mixes HDR-feasible row assignments; transition rows still come from KKT
-oracles. An explicit primal-dual gap, including row-oracle errors, controls
-acceptance. Failed solves raise `RobustPlanningError`; no unchecked model is
-returned.
+With a planning particle budget, the backup reads each observation's alpha
+vectors on the same retained support. An omitted successor contributes zero
+future value. Its transition probability and immediate reward still enter
+the robust optimization.
+
+The backward sweep calls `RobustPBVIBackup(vf,n,beliefs)` once per stage.
+For each belief it solves every available action against the fixed next-stage
+alpha vectors. The CDF LP uses the row's supplied probability bounds. For PDF
+regions, the solver refines a primal LP relaxation with log-density tangent
+constraints until a feasible transition model attains the required objective
+gap. On the final decision, immediate rewards alone determine each row minimum.
+
+For each possible observation, the backup selects one maximizing next-stage
+alpha vector under the minimizing rows. It uses these same rows to construct
+the action's alpha vector on the current support. The stage returns `Gamma`,
+`q`, and `T_star`. Each belief contributes
+a single winning alpha vector to its support's set. Equal coefficient vectors
+appear once. The receding policy reads the root action values and applies the
+selected action's stored model to the real observation.
 
 Future belief values are evaluated using unnormalized joint masses:
 `P(z)*max_alpha sum_t b'(t)*alpha(t) = max_alpha sum_(s,t) b(s)*T(t|s,a)*O(z|t,a)*alpha(t)`.
@@ -876,15 +897,10 @@ state. Tests independently reconstruct the posteriors with `exact_belief_update`
 and compare against this paper-layout objective.
 
 `RobustActionBackup` reports `current_reward`, `expected_future_value`, bounds,
-gap, iteration count, a supporting continuation vector, and `selected_rows`.
-Its feasible upper value equals current reward plus discounted future value,
-up to roundoff. `value` is its lower bound. `robust_decision` compares all
-available actions and verifies the resulting selection gap. By default, stable
-action-ID order resolves machine-precision ties; `tied_action_rdn=true` samples
-uniformly among these ties. **Bounds concern the inner problem for
-the specified finite continuation collection and calibrated HDRs**, not a global
-certificate for the true dynamics or the exact infinite collection. Arithmetic
-and diagnostics are floating-point, not interval certified.
+gap, iteration count, `alpha_vector`, and `selected_rows`. Its `value` is
+the belief-weighted alpha vector, equal to current reward plus discounted
+expected future value. Bounds apply to this action's minimization with the
+supplied next-stage alpha vectors and row sets.
 
 `prepare_decision!` can prepare a decision in an `ExactAdaptiveUpdater` directly.
 `RobustPolicy` and its matching `updater(policy)` automate that handoff: repeated
@@ -895,8 +911,8 @@ No true simulator state, mode, count history, or fault schedule is an input.
 Neither fitting nor hypothetical belief updates consume a real pending model.
 
 `RobustPlannerOptions` exposes the gap tolerance, iteration limit, and caps on
-supports, hypotheses, cached actions/rows/edges, score entries, mixture columns,
-continuation vectors, and training points. Exceeding a cap reports an error;
+supports, hypotheses, cached actions/rows/edges, score entries,
+alpha vectors, and training points. Exceeding a cap reports an error;
 it does not prune hypotheses, silently shorten N, or substitute a mean row.
 Model/calibration edits invalidate the caches and require a new value function.
 `RobustPolicy` retains the configured finite horizon. The example now explicitly
@@ -951,7 +967,7 @@ actions. Rendering keeps the drone visible at its goal configuration.
 ```julia
 pomdp = DroneSurveillancePOMDP(region_A=DSPos(1,1), obstacles=[DSPos(3,5)])
 b0 = ExactAdaptiveBelief(pomdp)
-template = RobustValueFunction(pomdp; horizon=2, epsilon=0.1, n_samples=512, seed=42)
+template = RobustValueFunction(pomdp; horizon=2, epsilon=0.1, uncertainty=:cdf, seed=42)
 policy = RecedingHorizonRobustPolicy(template; H=3) # episode H=3, lookahead L=2
 # Run only after the requested main-module review:
 result = simulate_robust(pomdp, policy; H=3, N_f=2, seed=42,
@@ -965,7 +981,7 @@ parent counts. Those rows are prepared before the observation. The environment
 then activates any scheduled fault, executes motion, and generates reward and
 camera data. The exact updater uses that SAME assignment to weight branches by
 b*theta*O; each branch carries its own unit count increment. Updated branch counts
-determine the HDRs at the next decision. Only the executed source/action row is
+determine the row sets at the next decision. Only the executed source/action row is
 incremented; other outgoing rows may still have all-two parameters. There is no
 single global count estimate and no physical count history passed to filtering.
 

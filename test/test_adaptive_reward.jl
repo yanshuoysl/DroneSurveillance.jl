@@ -14,21 +14,21 @@ end
     model = DS.DroneSurveillancePOMDP(obstacles=DS.DSPos[])
     r = DS.DSState((3, 3), 0)
 
-    @testset "Ordinary motion, stay, rotations, and uncertain modes cost one" begin
+    @testset "Ordinary motion, stay, rotations, and uncertain modes earn zero" begin
         for heading in (0, 90, 180, 270), mode in (nominal, one_fault, all_faults), action in 1:6
             s = DS.adaptive_state(model, DS.DSState((3, 3), heading), mode)
             for sp in DS.adaptive_transition(model, s, action).vals
                 before = copy(s.counts.increments)
                 next_before = copy(sp.counts.increments)
-                @test DS.adaptive_reward(model, s, action, sp) == -1.0
-                @test reward(model, s, action, sp) == -1.0
+                @test DS.adaptive_reward(model, s, action, sp) == 0.0
+                @test reward(model, s, action, sp) == 0.0
                 @test s.counts.increments == before
                 @test sp.counts.increments == next_before
             end
         end
     end
 
-    @testset "Goal-entry reward is exactly 100, only on entry" begin
+    @testset "Goal-entry reward is exactly one, only on entry" begin
         p = DS.DroneSurveillancePOMDP(region_B=DS.DSPos(3, 3), obstacles=DS.DSPos[])
         # Independent command offsets by heading; all four translations can
         # enter the goal, retaining their original heading.
@@ -43,18 +43,18 @@ end
             s = DS.adaptive_state(p, source)
             for mode in DS.successor_modes(nominal)
                 sp = DS.adaptive_state(p, DS.DSState(p.region_B, heading), mode)
-                @test DS.adaptive_reward(p, s, action, sp) == 100.0
-                @test reward(p, s, action, sp) == 100.0
+                @test DS.adaptive_reward(p, s, action, sp) == 1.0
+                @test reward(p, s, action, sp) == 1.0
                 for a in 1:6
                     @test DS.adaptive_reward(p, sp, a, sp) == 0.0
                 end
             end
             stayed = DS.adaptive_state(p, source)
-            @test DS.adaptive_reward(p, s, action, stayed) == -1.0
+            @test DS.adaptive_reward(p, s, action, stayed) == 0.0
         end
     end
 
-    @testset "Obstacle collisions cost 100; a stay before an obstacle costs one" begin
+    @testset "Obstacle entry earns minus one and staying earns zero" begin
         targets = (
             ((3, 4), (3, 2), (2, 3), (4, 3)),
             ((4, 3), (2, 3), (3, 4), (3, 2)),
@@ -67,9 +67,9 @@ end
             for mode in DS.successor_modes(nominal)
                 crashed = DS.adaptive_state(p, DS.UNSAFE_CONFIG, mode)
                 stayed = DS.adaptive_state(p, s.config, mode)
-                @test DS.adaptive_reward(p, s, action, crashed) == -100.0
-                @test reward(p, s, action, crashed) == -100.0
-                @test DS.adaptive_reward(p, s, action, stayed) == -1.0
+                @test DS.adaptive_reward(p, s, action, crashed) == -1.0
+                @test reward(p, s, action, crashed) == -1.0
+                @test DS.adaptive_reward(p, s, action, stayed) == 0.0
                 for a in 1:6
                     @test DS.adaptive_reward(p, crashed, a, crashed) == 0.0
                 end
@@ -77,13 +77,13 @@ end
         end
     end
 
-    @testset "Executed boundary crossings cost 100; staying costs one" begin
+    @testset "Boundary crossings earn minus one and staying earns zero" begin
         for (action, position) in enumerate(((3, 5), (3, 1), (1, 3), (5, 3)))
             s = DS.adaptive_state(model, DS.DSState(position, 0))
             for mode in DS.successor_modes(nominal)
                 outside = DS.adaptive_state(model, DS.UNSAFE_CONFIG, mode)
-                @test DS.adaptive_reward(model, s, action, outside) == -100.0
-                @test DS.adaptive_reward(model, s, action, DS.adaptive_state(model, s.config, mode)) == -1.0
+                @test DS.adaptive_reward(model, s, action, outside) == -1.0
+                @test DS.adaptive_reward(model, s, action, DS.adaptive_state(model, s.config, mode)) == 0.0
             end
         end
     end
@@ -92,12 +92,12 @@ end
         goal_model = DS.DroneSurveillancePOMDP(obstacles=DS.DSPos[])
         obstacle_model = DS.DroneSurveillancePOMDP(obstacles=[DS.DSPos(4, 3)])
         for (p, config, commanded_reward, mean_reward) in (
-                (goal_model, DS.DSState((4, 5), 0), 100.0, 49.5),
-                (obstacle_model, r, -100.0, -50.5))
+                (goal_model, DS.DSState((4, 5), 0), 1.0, 0.5),
+                (obstacle_model, r, -1.0, -0.5))
             s = DS.adaptive_state(p, config)
             distribution = DS.adaptive_transition(p, s, 4)
             rewards = [DS.adaptive_reward(p, s, 4, sp) for sp in distribution.vals]
-            @test rewards[1:7] == fill(-1.0, 7)
+            @test rewards[1:7] == zeros(7)
             @test rewards[8:14] == fill(commanded_reward, 7)
             @test sum(distribution.probs .* rewards) ≈ mean_reward
             # Changes to the parameter history do not affect the reward.

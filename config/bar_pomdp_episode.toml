@@ -1,0 +1,26 @@
+[experiment]
+episodes = 100
+
+[simulation]
+seed = 42 # First episode seed. Later episodes increment this seed.
+episode_horizon = 150
+warmup = false
+
+[planning]
+lookahead = 3
+particles = 16
+uncertainty = "cdf"
+epsilon = 0.05
+tied_action_rdn = true
+
+[filtering]
+particles = 128
+
+[faults]
+max_faults = 2
+# Omit time_step and action to sample up to max_faults faults per episode.
+
+[output]
+directory = "../test/output/bar_pomdp_episode"
+generate_gif = true
+# generate_jpgs = true # Defaults to generate_gif.

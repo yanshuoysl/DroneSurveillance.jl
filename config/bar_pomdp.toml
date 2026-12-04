@@ -1,0 +1,26 @@
+[simulation]
+seed = 42
+episode_horizon = 150
+warmup = false
+
+[planning]
+lookahead = 3
+particles = 16 # Most Probable budget for hypothetical beliefs.
+uncertainty = "cdf" # LP solver
+# uncertainty = "pdf" # density HDR and primal solver.
+epsilon = 0.05
+tied_action_rdn = true 
+# pdf_samples = 512 # Optional when using PDF.
+
+[filtering]
+particles = 128 # Omit for exact filtering.
+
+[faults]
+max_faults = 2
+time_step = 3
+action = 4
+
+[output]
+directory = "../test/output" # Relative to this config file.
+generate_gif = true
+# generate_jpgs = true # Defaults to generate_gif.

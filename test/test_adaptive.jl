@@ -24,7 +24,7 @@ end
     @test !applicable(transition,p,s,1) # callers must select a learned/physical model
     @test !applicable(transition,p,s.config,1)
     @test ordered_actions(p) == collect(1:6)
-    @test discount(p) == 0.95
+    @test discount(p) == 1.0
     moves = ((0,((2,3),(2,1),(1,2),(3,2))),
              (90,((3,2),(1,2),(2,3),(2,1))),
              (180,((2,1),(2,3),(3,2),(1,2))),

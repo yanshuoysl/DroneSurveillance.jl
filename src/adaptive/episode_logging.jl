@@ -57,6 +57,18 @@ function episode_event(logger, event; kwargs...)
     flush(logger.file)
 end
 
+function log_belief_generation!(logger, step, progress)
+    episode_event(logger,:belief_generation; step,progress...)
+    if logger.terminal !== nothing && logger.terminal !== devnull
+        (; status,depth,max_depth,processed_parents,total_parents,generated_beliefs) = progress
+        println(logger.terminal,"Planning step ",step," | belief layer B",depth," of B",max_depth,
+            " ",status," | parent beliefs processed ",processed_parents,"/",total_parents,
+            " | distinct beliefs generated ",generated_beliefs)
+        flush(logger.terminal)
+    end
+    return nothing
+end
+
 configuration_record(r::DSState) = (; position=Tuple(r.quad), heading=r.heading)
 count_key_record(k::CountKey) = (; source=configuration_record(k.config),
     mode=k.mode, action=k.action, destination=configuration_record(k.next_config), next_mode=k.next_mode)
@@ -117,20 +129,34 @@ end
 
 named_actions(available) = [(a, action_name(a)) for a in available]
 
+function row_uncertainty_record(row)
+    row.bounds === nothing && return (; uncertainty=:pdf, tau=row.tau)
+    lower, upper = row.bounds
+    return (; uncertainty=:cdf, lower, upper)
+end
+
+episode_map_record(pomdp) = (; size=pomdp.size, start=Tuple(pomdp.region_A),
+    goal=Tuple(pomdp.region_B), obstacles=Tuple.(pomdp.obstacles),
+    camera=[collect(r) for r in eachrow(pomdp.camera.confusion)])
+
+episode_candidate_record(result::NamedTuple) = result
+episode_candidate_record(result::RobustActionBackup) =
+    (; action=result.action, value=result.value, lower_bound=result.lower_bound,
+       upper_bound=result.upper_bound, gap=result.gap, current_reward=result.current_reward,
+       future_value=result.expected_future_value, iterations=result.iterations)
+
 function log_decision!(logger, p, b, a, decision, step;
                        episode_stage=nothing,lookahead=nothing,planning_mode=nothing,fit=nothing)
     logger === nothing && return
     prior = belief_record(logger, b; pomdp=p)
     boundary_risks = boundary_action_diagnostics(p, prior)
     candidates = decision === nothing ? nothing :
-        [(; action=r.action, value=r.value, lower_bound=r.lower_bound, upper_bound=r.upper_bound,
-             gap=r.gap, current_reward=r.current_reward, future_value=r.expected_future_value,
-             iterations=r.iterations) for r in decision.action_results]
+        episode_candidate_record.(decision.action_results)
     rows = if decision === nothing || !logger.details
         nothing
     else
         [(; parent_id=hypothesis_id!(logger,k), row_id="$(hypothesis_id!(logger,k))/$a",
-            counts=row.alpha, probabilities=row.theta, tau=row.tau, epsilon=row.epsilon,
+            counts=row.alpha, probabilities=row.theta, epsilon=row.epsilon, row_uncertainty_record(row)...,
             successors=[(; configuration=configuration_record(r), mode=m) for (r,m) in row.successors])
          for (k,row) in sort!(collect(decision.selected_rows._rows); by=p -> planning_key_order(first(p)))]
     end
@@ -142,7 +168,8 @@ function log_decision!(logger, p, b, a, decision, step;
     if logger.terminal !== nothing
         io = logger.terminal
         println(io, "Step ", step, ": action=", a, " (", action_name(a), ")",
-            decision === nothing ? "" : "; episode_stage=$episode_stage, planning_stage=$(decision.stage), L=$lookahead, selection_gap=$(decision.selection_gap)")
+            decision === nothing ? "" : "; episode_stage=$episode_stage, planning_stage=$(decision.stage), L=$lookahead",
+            decision === nothing || decision.selection_gap === nothing ? "" : ", selection_gap=$(decision.selection_gap)")
         fit === nothing || println(io,"  local fit: ",fit.points," training beliefs; ",fit.updates," value updates")
         candidates === nothing || println(io, "  action values: ", [(r.action, round(r.value; digits=6)) for r in candidates])
         prior === nothing || println(io, "  belief before: ", prior.size, " hypotheses")
@@ -208,7 +235,7 @@ function log_posterior!(logger, p, b, bp, a, o, decision, step;filter_report=not
         println(logger.terminal, "  mode probabilities: ", [(m.mode, round(m.probability; digits=4)) for m in posterior.modes])
         filter_report === nothing || println(logger.terminal,"  particle filter: ",filter_report.expanded,
             " -> ",filter_report.retained," retained histories; ",filter_report.configurations," configurations preserved")
-        println(logger.terminal, "  phi: +1 per feasible branch's own key; updated HDRs are used at the next decision")
+        println(logger.terminal, "  phi: +1 per feasible branch's own key; the next decision uses updated row sets")
         flush(logger.terminal)
     end
 end

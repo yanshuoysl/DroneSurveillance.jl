@@ -32,10 +32,11 @@ export DSPos, DSState, DSObservation, DroneSurveillancePOMDP, ACTIONS_DICT,
        BeliefTransitionRows, exact_belief_update, prepare_belief_update!,
        ZeroObservationEvidence,
        DirichletHDR, estimate_tau, build_row_hdr, contains,
+       CDFTransitionRegion, build_row_cdf,
        HDRRowMinimum, RowMinimizationError, minimize_hdr_row,
-       RobustPlannerOptions, RobustValueFunction, RobustContinuation,
+       RobustPlannerOptions, RobustValueFunction, RobustAlphaVector, RobustContinuation,
        RobustPlanningError, RobustActionBackup, RobustDecision,
-       fit_value_function!, backup_action, robust_decision, prepare_decision!,
+       RobustPBVIBackup, fit_value_function!, backup_action, robust_decision, prepare_decision!,
        RobustPolicy, RobustPolicyUpdater, reset_robust_policy!,
        RecedingHorizonRobustPolicy, RecedingHorizonRobustUpdater, configuration_stratified_particles
 
@@ -66,12 +67,12 @@ include("adaptive/hyperstates.jl")
     DroneSurveillancePOMDP(; size=(5, 5), region_A=[1, 1],
         region_B=[size[1], size[2]], initial_heading=0,
         obstacles=random_obstacles(size; exclude=[region_A, region_B]),
-        camera=KnownCamera(), discount_factor=0.95)
+        camera=KnownCamera(), discount_factor=1.0)
 
 Adaptive robust drone model with hyperstate (configuration, fault mode, counts).
 The camera reports noisy classes for three cells ahead. Commands are relative to
-heading; all six commands are available at every active pose. Goal entry earns +100, boundary/obstacle collision
--100, and other active transitions -1. Goal/collision terminate the episode.
+heading. All six commands are available at every active pose. Goal entry earns
++1, collision earns -1, and other moves earn 0. Goal and collision end the episode.
 Learned transitions require an explicit selected row; the physical simulator
 executes hidden permanent action faults separately. There is no finite global
 state enumeration because count histories are unbounded.
@@ -86,7 +87,7 @@ state enumeration because count histories are unbounded.
     @assert all(pos -> 1 <= pos[1] <= size[1] && 1 <= pos[2] <= size[2], obstacles) "obstacles must be inside the grid"
     @assert region_A ∉ obstacles && region_B ∉ obstacles "start and goal must be free"
     camera::KnownCamera = KnownCamera()
-    discount_factor::Float64 = 0.95
+    discount_factor::Float64 = 1.0
 end
 
 include("adaptive/state_construction.jl")
@@ -110,7 +111,7 @@ end
 
 Return all six commands at every active configuration. Outward and obstacle-directed
 commands are evaluated through their transition/reward consequences: an executed
-collision enters UNSAFE_CONFIG and earns -100; staying costs -1.
+collision earns -1, enters UNSAFE_CONFIG, and ends the episode. Staying earns 0.
 No pose-dependent action mask or hidden fault mode restricts the action set.
 Terminal states have no available actions.
 """
@@ -131,6 +132,9 @@ function POMDPs.actions(pomdp::DroneSurveillancePOMDP, s::AdaptiveState)
 end
 
 include("adaptive/hdr.jl")
+include("adaptive/cdf_uncertainty.jl")
+using .CDFUncertainty: BetaCDFRegion
+include("adaptive/cdf_rows.jl")
 include("adaptive/locomotion.jl")
 include("adaptive/row_minimization.jl")
 include("adaptive/parameter_update.jl")
@@ -146,8 +150,8 @@ end
 
 include("adaptive/belief.jl")
 include("adaptive/planning.jl")
-include("adaptive/mixture_master.jl")
 include("adaptive/robust_backup.jl")
+include("adaptive/cdf_backup.jl")
 include("adaptive/particles.jl")
 include("adaptive/robust_policy.jl")
 

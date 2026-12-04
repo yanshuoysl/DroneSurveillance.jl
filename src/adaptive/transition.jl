@@ -1,4 +1,4 @@
-# Combined kernels over (r, m, phi). The separate AR-POMDP factors live in
+# Combined kernels over (r, m, phi). The separate BAR-POMDP factors live in
 # locomotion.jl and parameter_update.jl; this file composes their probabilities.
 
 """
@@ -12,7 +12,7 @@ configuration/mode pair has its own parameter; no factorization is imposed.
 Only this (r,m,a) row of `s.counts` is read, with an implicit prior count of two
 per feasible pair. Terminal states have no learned row and raise ArgumentError.
 This function does not increment counts or sample a latent transition model.
-It is a Bayesian baseline, not the AR-POMDP's uncertain locomotion/mode row.
+It is the Bayesian baseline for the BAR-POMDP's locomotion/mode row.
 """
 function posterior_predictive_row(pomdp::DroneSurveillancePOMDP, s::AdaptiveState,
                                   action::Integer)
@@ -49,7 +49,7 @@ stay branches and branches entering a goal or unsafe state.
 Without `theta`, use the Dirichlet posterior predictive row. An explicit `theta`
 must be a probability vector in the order of `feasible_successors`; this permits
 a fixed physical model, a posterior sample, or a candidate row. It is checked
-for simplex membership only. Use `robust_transition` to also require HDR
+for simplex membership only. Use `robust_transition` to also require uncertainty set
 membership. There is no deterministic motion rule based on a fault flag.
 
 Goal/unsafe sources are absorbing and keep their mode and counts. An explicit
@@ -76,24 +76,23 @@ function adaptive_transition(pomdp::DroneSurveillancePOMDP, s::AdaptiveState,
 end
 
 """
-    robust_transition(pomdp, s::AdaptiveState, action, theta; hdr::DirichletHDR)
+    robust_transition(pomdp, s::AdaptiveState, action, theta; uncertainty_set)
 
-Instantiate an AR-POMDP transition kernel using a row `theta` chosen from a
-previously calibrated HDR. `theta` is ordered as `hdr.successors`; a complete
-reordering of S(r,m,a) is allowed. The HDR must match both the complete support
-and this hyperstate's current row counts. Incomplete, unrelated, or stale HDRs
-are rejected, as are vectors outside the simplex or the HDR.
+Instantiate a BAR-POMDP transition kernel with a row `theta` from a PDF or CDF
+uncertainty set. The set must match the complete support and current row counts.
+Use `theta` in the set's successor order. The `hdr` keyword remains available
+for PDF callers.
 
-This validates and applies a candidate row; it does not choose a worst-case row.
-That choice requires the robust planner's continuation values. The calibrated
-HDR retains its existing Monte Carlo approximation; no threshold is reestimated
-here. All count increments are the same as in `adaptive_transition`.
+This validates and applies a candidate row using the supplied bounds or cutoff.
+Count increments follow `adaptive_transition`.
 
-Terminal sources have no HDR row: use their absorbing `adaptive_transition`.
+For terminal sources use the absorbing `adaptive_transition`.
 """
 function robust_transition(pomdp::DroneSurveillancePOMDP, s::AdaptiveState,
                            action::Integer, theta::AbstractVector{<:Real};
-                           hdr::DirichletHDR)
-    physical = locomotion_mode_transition(pomdp, s, action, theta; hdr)
+                           hdr::Union{Nothing,DirichletHDR}=nothing,
+                           uncertainty_set::Union{Nothing,TransitionUncertainty}=hdr)
+    uncertainty_set === nothing && throw(ArgumentError("robust transition requires a row uncertainty set"))
+    physical = locomotion_mode_transition(pomdp, s, action, theta; uncertainty_set)
     return transition_distribution(pomdp, s, action, physical.vals, physical.probs)
 end

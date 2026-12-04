@@ -205,11 +205,11 @@ end
                             for (rp, mp) in hdr.successors]
             minima[a] = DS.minimize_hdr_row(hdr, coefficients)
         end
-        @test minima[2].status == :constant_values && minima[2].value ≈ -1
-        @test minima[4].value > -1
+        @test minima[2].status == :constant_values && minima[2].value == 0
+        @test minima[4].value ≈ sum(minima[4].theta[8:14])
         @test sum(minima[4].theta[8:14]) < 0.5 # nature reduces goal entry
-        @test minima[3].value < -1
-        @test sum(minima[3].theta[8:14]) > 0.5 # nature increases collision
+        @test minima[3].value ≈ -sum(minima[3].theta[8:14])
+        @test minima[3].value < -0.5 # nature increases collision mass
         @test isempty(source.counts.increments)
     end
 

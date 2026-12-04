@@ -62,8 +62,8 @@ end
     @testset "Goal/collision stop immediately, retaining entry reward and counts" begin
         blocked = DS.DroneSurveillancePOMDP(obstacles=[DS.DSPos(4, 3)])
         for (p, source, expected_reason, expected_reward) in (
-                (model, DS.adaptive_state(model, DS.DSState((4, 5))), :goal, 100.0),
-                (blocked, DS.adaptive_state(blocked, DS.DSState((3, 3))), :collision, -100.0)),
+                (model, DS.adaptive_state(model, DS.DSState((4, 5))), :goal, 1.0),
+                (blocked, DS.adaptive_state(blocked, DS.DSState((3, 3))), :collision, -1.0)),
                 H in (1, 10)
             calls = NamedTuple[]
             up = TerminationTestUpdater(calls)
@@ -123,8 +123,8 @@ end
             @test length(up.calls) == H
             @test result.final_state.config.quad == start.config.quad
             @test result.final_state.config.heading == (kernel === stay_kernel ? 0 : mod(90H, 360))
-            @test sum(step.r for step in result.history) == -H
-            @test all(step.r == -1 && step.a == 5 for step in result.history)
+            @test sum(step.r for step in result.history) == 0
+            @test all(step.r == 0 && step.a == 5 for step in result.history)
             @test collect(step.t for step in result.history) == collect(1:H)
             @test sum(values(result.final_state.counts.increments)) == H
             @test beliefs[1] === :initial
@@ -169,7 +169,7 @@ end
         end
         result = DS.simulate_adaptive(model, policy, up, nothing;
                     H=1, initial_state=edge, transition_kernel=kernel)
-        @test result.reason == :collision && result.total_reward == -100
+        @test result.reason == :collision && result.total_reward == -1
         @test result.steps == kernel_calls[] == 1
         @test length(up.calls) == 1
         @test isempty(edge.counts.increments)
@@ -197,11 +197,12 @@ end
             @test result.steps == min(H, length(route))
             @test result.reason == (H < length(route) ? :horizon : :goal)
             @test sum(values(result.final_state.counts.increments)) == result.steps
+            @test discounted_reward(result.history) == (result.reason == :goal ? 1.0 : 0.0)
             if result.reason == :goal
                 positions = [entry.sp.config.quad for entry in result.history]
                 @test DS.DSPos(3, 3) in positions
                 @test findfirst(==(p.region_B), positions) == length(result.history)
-                @test last(result.history).r == 100
+                @test last(result.history).r == 1
             end
         end
     end

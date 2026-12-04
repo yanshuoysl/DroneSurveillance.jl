@@ -18,7 +18,7 @@ end
     @testset "Default, reproducible ties, partial ties, and unique maxima" begin
         default = DS.robust_decision(p,b,0,vf)
         @test default.action == 1
-        @test all(isapprox(r.value,-1.0;atol=1e-12) for r in default.action_results)
+        @test all(iszero(r.value) for r in default.action_results)
         rng = MersenneTwister(42)
         before = rng_fingerprint(rng)
         @test DS.robust_decision(p,b,0,vf;rng).action == 1
@@ -31,10 +31,13 @@ end
         @test sequence == random_sequence(42)
         @test sequence != random_sequence(43)
         @test Set(sequence) == Set(1:6)
-        corner = DS.ExactAdaptiveBelief(p)
-        corner_decision = DS.robust_decision(p,corner,0,vf)
-        @test all(r.value < -1 for r in corner_decision.action_results if r.action in (2,3))
-        @test all(DS.robust_decision(p,corner,0,vf;tied_action_rdn=true,rng).action in (1,4,5,6)
+        north = DS.adaptive_state(p,DS.DSState((4,5),0))
+        south = DS.adaptive_state(p,DS.DSState((4,5),180))
+        mixed = DS.ExactAdaptiveBelief(p,[north=>0.5,south=>0.5])
+        mixed_decision = DS.robust_decision(p,mixed,0,vf)
+        @test all(r.value < 0 for r in mixed_decision.action_results if r.action in (1,2))
+        @test all(r.value == 0 for r in mixed_decision.action_results if r.action in (5,6))
+        @test all(DS.robust_decision(p,mixed,0,vf;tied_action_rdn=true,rng).action in (3,4)
                   for _ in 1:24)
         near_goal = DS.ExactAdaptiveBelief(p,DS.adaptive_state(p,DS.DSState((4,5))))
         before = rng_fingerprint(rng)
@@ -72,7 +75,7 @@ end
         expected_rng = MersenneTwister(42)
         expected = [rand(expected_rng,collect(1:6)) for _ in 1:2]
         @test [r.a for r in result.history] == expected
-        @test all(isapprox(c.value,-1;atol=1e-12) for r in result.history for c in r.decision.action_values)
+        @test all(iszero(c.value) for r in result.history for c in r.decision.action_values)
         @test rng_fingerprint(policy._tie_rng) == rng_fingerprint(expected_rng)
         @test rng_fingerprint(policy._particle_rng) == rng_fingerprint(MersenneTwister(policy.particle_seed))
         DS.reset_robust_policy!(policy)

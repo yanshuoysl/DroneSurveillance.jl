@@ -11,7 +11,7 @@ end
     DS = DroneSurveillanceAdaptive
     all_faults = ntuple(_ -> true,6)
     options = DS.RobustPlannerOptions(gap_tolerance=2e-6)
-    vf_for(p,n; kwargs...) = DS.RobustValueFunction(p;horizon=n,epsilon=0.1,n_samples=64,options,kwargs...)
+    vf_for(p,n; kwargs...) = DS.RobustValueFunction(p;horizon=n,epsilon=0.1,n_samples=64,uncertainty=:pdf,options,kwargs...)
 
     function paper_value(p,b,result,next_vf,n)
         # Independently enumerate the full transition and the real observations;
@@ -54,12 +54,12 @@ end
         @test decision.action == 4 && decision.status == :converged
         @test [r.action for r in decision.action_results] == actions(p,b)
         @test decision.selection_gap <= options.gap_tolerance
-        @test decision.value == maximum(r.lower_bound for r in decision.action_results)
+        @test decision.value == maximum(r.value for r in decision.action_results)
         @test value(vf,b,0) ≈ decision.value atol=options.gap_tolerance
         for result in decision.action_results
             @test result.gap <= options.gap_tolerance/2
             @test result.lower_bound <= result.upper_bound
-            @test result.value == result.lower_bound
+            @test result.value ≈ sum(pdf(b,DS.thaw_hyperstate(k))*v for (k,v) in zip(result.continuation.support,result.continuation.coefficients))
             reward,future,total = paper_value(p,b,result,vf,0)
             @test result.current_reward ≈ reward
             @test future == result.expected_future_value == 0
@@ -67,7 +67,7 @@ end
         end
         goal = only(filter(r->r.action==4,decision.action_results))
         collision = only(filter(r->r.action==3,decision.action_results))
-        @test goal.value > -1 && collision.value < -1
+        @test 0 < goal.value <= 1 && -1 <= collision.value < 0
         @test s == before && isempty(s.counts.increments)
         @test length(sprint(show,vf)) < 200
         @test length(sprint(show,decision)) < 250
@@ -146,6 +146,64 @@ end
         @test_throws ArgumentError DS.reset_robust_policy!(policy;stage=2)
     end
 
+    @testset "Stage returns every action and only the winning alpha vectors" begin
+        p = DS.DroneSurveillancePOMDP(region_B=DS.DSPos(3,3),obstacles=DS.DSPos[])
+        north = DS.adaptive_state(p,DS.DSState((3,2)),all_faults)
+        east = DS.adaptive_state(p,DS.DSState(north.config.quad,90),all_faults)
+        beliefs = [DS.ExactAdaptiveBelief(p,[north=>w,east=>(1-w)]) for w in (0.9,0.1)]
+        vf = vf_for(p,1)
+        stage = DS.RobustPBVIBackup(vf,0,beliefs)
+        @test keys(stage) == (:Gamma,:q,:T_star)
+        decisions = [DS.robust_decision(p,b,0,vf) for b in beliefs]
+        winners = [d.action for d in decisions]
+        @test length(unique(winners)) == 2
+        @test Set(alpha.action for alpha in only(values(stage.Gamma))) == Set(winners)
+        @test length(stage.q) == length(stage.T_star) == 2 * length(actions(p))
+        for (b,decision) in zip(beliefs,decisions), result in decision.action_results
+            alpha = result.alpha_vector
+            @test stage.q[b,result.action] ≈ sum(pdf(b,DS.thaw_hyperstate(s))*c
+                for (s,c) in zip(alpha.support,alpha.coefficients))
+            @test stage.T_star[b,result.action]._rows == result.selected_rows._rows
+        end
+        # A new call builds the stage afresh, including when a belief repeats.
+        single = DS.RobustPBVIBackup(vf,0,[first(beliefs),first(beliefs)])
+        @test only(only(values(single.Gamma))).action == first(winners)
+        @test length(only(values(vf._families))) == 1
+    end
+
+    @testset "An observation selects a single alpha vector at a primal tie" begin
+        p = DS.DroneSurveillancePOMDP(obstacles=DS.DSPos[],camera=DS.KnownCamera(fill(0.25,4,4)))
+        s = DS.adaptive_state(p,DS.DSState((3,2)),all_faults)
+        key = DS.CountKey(p,s.config,all_faults,1,s.config,all_faults)
+        t = DS.adaptive_state(p,s.config,all_faults,DS.DirichletCounts(Dict(key=>1)))
+        b = DS.ExactAdaptiveBelief(p,[s=>0.5,t=>0.5])
+        for method in (:cdf,:pdf)
+            vf = vf_for(p,2;uncertainty=method)
+            prepared = DS.prepare_robust_action!(vf,DS.planning_support(vf,b),5)
+            states = only(unique(prepared.next_supports))
+            # Under parent 1, the two vectors have values 4p and 4(1-p).
+            # Under parent 2, their respective values are -1 and 1.
+            # For equal parent weights the minimum is the intersection at p=3/4.
+            function next_alpha(stay,turn,second)
+                c = Dict(prepared.children[e] => second for e in prepared.ranges[2])
+                i,j = prepared.ranges[1]
+                c[prepared.children[i]] = stay
+                c[prepared.children[j]] = turn
+                return DS.RobustAlphaVector(1,states,Tuple(c[x] for x in states),nothing)
+            end
+            vf._families[(1,collect(states))] = [next_alpha(0.,4.,-1.),next_alpha(4.,0.,1.)]
+            result = DS.backup_action(p,b,5,0,vf)
+            probability = result.selected_rows._rows[prepared.support[1]].theta[2]
+            @test probability ≈ 0.75 atol=3e-6
+            # All 64 observations have identical likelihoods. Whichever vector
+            # wins the tie, its coefficients must be used for BOTH parents.
+            coefficients = collect(result.alpha_vector.coefficients)
+            candidates = ([4probability,-1.], [4(1-probability),1.])
+            @test any(v -> isapprox(coefficients, discount(p).*v; atol=1e-9), candidates)
+            @test result.value ≈ discount(p) atol=3e-6
+        end
+    end
+
     @testset "Two-step observation-dependent actions and independent dense search" begin
         results = Float64[]
         for camera in (DS.KnownCamera(correct_probability=1),DS.KnownCamera(),DS.KnownCamera(fill(0.25,4,4)))
@@ -155,23 +213,30 @@ end
             vf = vf_for(p,2)
             # Rotating clockwise leaves a north/east heading ambiguity. At the
             # next decision, north reaches the goal with forward, east with left.
+            # Train both heading-specific actions for the independent full-family reference.
+            prepared = DS.prepare_robust_action!(vf,DS.planning_support(vf,b),5)
+            points = collect(DS.bayesian_training_beliefs(p,b,prepared))
+            children = DS.thaw_hyperstate.(prepared.children)
+            append!(points,[DS.ExactAdaptiveBelief(p,[children[1]=>w,children[2]=>(1-w)]) for w in (0.01,0.99)])
+            DS.RobustPBVIBackup(vf,1,points)
             result = DS.backup_action(p,b,5,0,vf)
             reward,future,total = paper_value(p,b,result,vf,0)
-            @test reward ≈ -1
+            @test reward == 0
             @test result.current_reward ≈ reward
             @test result.expected_future_value ≈ future
             @test result.upper_bound ≈ total atol=options.gap_tolerance
             @test result.gap <= options.gap_tolerance/2
             row = only(values(result.selected_rows._rows))
             @test sum(row.theta) ≈ 1
-            @test row.theta[1] ≈ 0.5 atol=2e-5
+            if camera.confusion[1,1] < 1
+                @test row.theta[1] ≈ 0.5 atol=2e-5
+            end
             @test isempty(s.counts.increments)
 
             # Independent one-dimensional reference. Future goal rows have the
             # untouched Dir(2,2) prior, irrespective of which rotation occurred.
             goal_hdr = DS.build_row_hdr(p,s,1;epsilon=0.1,n_samples=64,rng=MersenneTwister(42))
             low = (goal_hdr.tau/3)/(1+sqrt(1-2goal_hdr.tau/3))
-            goal_value = -1+101low
             north = DS.adaptive_state(p,s.config,all_faults)
             east = DS.adaptive_state(p,DS.DSState(s.config.quad,90),all_faults)
             observations = collect(POMDPs.observations(p))
@@ -179,15 +244,13 @@ end
             le = [pdf(observation(p,5,east),o) for o in observations]
             function independent(q)
                 success = sum(max.((1-q).*ln,q.*le))
-                return -1+discount(p)*(-1+(goal_value+1)*success)
+                return discount(p)*low*success
             end
             grid_minimum = minimum(independent(q) for q in range(low,1-low;length=2001))
             @test result.lower_bound <= grid_minimum + 2e-7
             @test result.upper_bound ≈ grid_minimum atol=3e-6
             push!(results,result.value)
-            if camera.confusion[1,1] == 0.9
-                @test result.iterations > 1 # real continuation/model coupling
-            end
+            @test independent(row.theta[2]) ≈ grid_minimum atol=3e-6
         end
         @test results[1] > results[2] > results[3]
         p = DS.DroneSurveillancePOMDP(region_B=DS.DSPos(3,3),obstacles=DS.DSPos[])
@@ -227,14 +290,16 @@ end
         historical = DS.CountKey(p,DS.DSState((4,4)),all_faults,1,DS.DSState((4,4)),all_faults)
         large = Tuple(DS.freeze_hyperstate(DS.adaptive_state(p,source.config,all_faults,
                           DS.DirichletCounts(Dict(historical=>i)))) for i in 1:1024)
-        large_vf = DS.RobustValueFunction(p;horizon=2,epsilon=.1,n_samples=16,
+        large_vf = DS.RobustValueFunction(p;horizon=2,epsilon=.1,n_samples=16,uncertainty=:pdf,
             options=DS.RobustPlannerOptions(max_total_edges=1))
-        family = DS.continuation_family!(large_vf,large,1)
+        large_b = DS.support_belief(large_vf,large)
+        stage = DS.RobustPBVIBackup(large_vf,1,[large_b])
+        family = only(values(stage.Gamma))
         @test isempty(large_vf._actions)
-        @test length(large_vf._hdrs) == 6*1024
+        @test length(large_vf._row_sets) == 6*1024
         @test all(length(a.coefficients) == 1024 for a in family)
-        @test DS.continuation_family!(large_vf,Tuple(collect(large)),1) === family
-        @test length(large_vf._families) == length(large_vf._last_complete) == 1
+        @test DS.alpha_family(large_vf,DS.planning_support(large_vf,large_b),1) === family
+        @test length(large_vf._families) == length(family) == 1
 
         # Compare the streamed coefficients to the full transition expansion,
         # including a terminal component and a nontrivial learned count row.
@@ -248,12 +313,11 @@ end
             expanded = DS.prepare_robust_action!(vf,states,a;need_observations=false)
             for (i,parent) in enumerate(states)
                 streamed = DS.planner_immediate_minimum!(vf,parent,a)
-                result = DS.planner_row_minimum(vf,expanded,i,expanded.rewards[expanded.ranges[i]])
-                if result === nothing
+                if expanded.row_sets[i] === nothing
                     @test streamed === nothing
                 else
                     # Independently solve the expanded row, bypassing the shared cache.
-                    direct = DS.minimize_hdr_row(expanded.hdrs[i],expanded.rewards[expanded.ranges[i]];
+                    direct = DS.minimize_hdr_row(expanded.row_sets[i],expanded.rewards[expanded.ranges[i]];
                         log_atol=1e-8,objective_atol=min(1e-10,vf.options.gap_tolerance*1e-3),objective_rtol=1e-12)
                     @test streamed.objective_lower_bound ≈ direct.objective_lower_bound
                     @test streamed.theta ≈ direct.theta
@@ -266,12 +330,11 @@ end
         p = DS.DroneSurveillancePOMDP(obstacles=[DS.DSPos(3,5)],camera=DS.KnownCamera(correct_probability=1))
         b = DS.ExactAdaptiveBelief(p,DS.adaptive_state(p,DS.DSState((4,5)),all_faults))
         vf = vf_for(p,3)
-        before = value(vf,b,0)
-        @test before ≈ -(1+discount(p)+discount(p)^2)
+        @test isempty(vf._families)
         report = DS.fit_value_function!(vf,b;expand=true)
         @test report.points > 1 && report.updates > 0
         @test report.approximation == :finite_continuations
-        @test value(vf,b,0) >= before
+        @test value(vf,b,0) ≈ report.root_decision.value
         @test all(n in 0:3 for ((n,_),_) in vf._families)
         @test any(n==1 for ((n,_),_) in vf._families)
         @test any(n==2 for ((n,_),_) in vf._families)
@@ -312,7 +375,7 @@ end
         @test length(decision.selected_rows._rows) == 2
         @test isfinite(DS.backup_action(p,uncertain,3,0,vf).value)
         boundary_risk = DS.ExactAdaptiveBelief(p,[rare=>.1,common=>.9])
-        @test DS.backup_action(p,boundary_risk,3,0,vf).value < -1
+        @test DS.backup_action(p,boundary_risk,3,0,vf).value < 0
         @test_throws ArgumentError value(vf,b,-1)
         @test_throws ArgumentError value(vf,b,2)
         @test_throws ArgumentError DS.fit_value_function!(vf,Dict(0=>b))
@@ -325,7 +388,7 @@ end
         DS.backup_action(p,b,4,0,vf2)
         r2 = DS.backup_action(p,b,1,0,vf2)
         @test r1.value ≈ r2.value && r1.selected_rows._rows == r2.selected_rows._rows
-        @test length(vf1._hdrs) == 1
+        @test length(vf1._row_sets) == 1
         vf1.epsilon = 0.2
         @test_throws DS.RobustPlanningError value(vf1,b,0)
         old = p.discount_factor

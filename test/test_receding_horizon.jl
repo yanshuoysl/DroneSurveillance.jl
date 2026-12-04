@@ -11,7 +11,7 @@ end
 
 @testset "Independent episode horizon and receding lookahead" begin
     DS = DroneSurveillanceAdaptive
-    model = DS.DroneSurveillancePOMDP(obstacles=[DS.DSPos(1,2)],
+    model = DS.DroneSurveillancePOMDP(obstacles=[DS.DSPos(2,2)],
         camera=DS.KnownCamera(correct_probability=1))
     all_failed = ntuple(_ -> true,6)
     source = DS.adaptive_state(model,DS.DSState((1,1)),all_failed)
@@ -75,7 +75,7 @@ end
         for step in 1:5
             prior = copy(b._logprobs)
             a = action(policy,b)
-            @test a == 4
+            @test a == 1 # Forward is the first action attaining zero.
             @test policy.stage == step-1
             @test policy._policy.value_function.horizon == min(2,6-step)
             @test policy._policy.stage == 0
@@ -169,6 +169,6 @@ end
             DS.adaptive_state(model,DS.DSState((3,3)),all_failed))
         states = DS.planning_support(small,ambiguous)
         @test_throws DS.RobustPlanningError DS.prepare_robust_action!(small,states,4)
-        @test isempty(small._hdrs)
+        @test isempty(small._row_sets)
     end
 end

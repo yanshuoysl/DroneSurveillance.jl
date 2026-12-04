@@ -1,6 +1,14 @@
+episode_planning_record(policy, steps) =
+    (; decision=nothing, episode_stage=steps, lookahead=nothing, mode=nothing, fit=nothing)
+
+episode_planning_record(policy::AdaptiveRobustPolicy, steps) =
+    (; decision=pending_robust_decision(policy), episode_stage=policy.stage,
+       lookahead=planning_window(policy), mode=planning_mode(policy), fit=policy_fit_summary(policy))
+
 """
     simulate_adaptive(pomdp, policy, belief_updater, initial_belief;
-        H, environment=nothing, transition_kernel=nothing, initial_state=..., rng=...)
+        H, environment=nothing, transition_kernel=nothing, initial_state=..., rng=...,
+        reward_function=adaptive_reward)
 
 Execute until goal, collision, or H actions. Supply exactly one physical
 `environment` or explicit custom `transition_kernel(p,s,a)` (useful for fixtures).
@@ -8,7 +16,9 @@ There is no implicit posterior-mean or adversarial physical model. Only this
 runner/environment receives true states. Policy/updater inputs remain b and
 (b,a,o). Custom kernels must produce complete hyperstates including counts.
 History retains the terminal reward, observation, update, and truth diagnostics.
-Phase timings exclude diagnostic logging and rendering. computation_seconds is
+The reward function receives `(pomdp, s, a, sp)` for each executed transition.
+Phase timings include live belief-generation progress and exclude logging
+between phases and rendering. computation_seconds is
 the sum of core phase wall times minus Julia-reported compilation (Julia >= 1.11);
 GC remains included. Older Julia versions report this adjusted total as nothing.
 For steady-state measurements, warm up the same workload using a separate policy.
@@ -16,7 +26,8 @@ For steady-state measurements, warm up the same workload using a separate policy
 function simulate_adaptive(pomdp::DroneSurveillancePOMDP, policy, belief_updater,
         initial_belief; H::Integer, environment=nothing, transition_kernel=nothing,
         initial_state::AdaptiveState=initial_adaptive_state(pomdp),
-        rng::AbstractRNG=Random.default_rng(), logger=nothing, reward_io=nothing)
+        rng::AbstractRNG=Random.default_rng(), logger=nothing, reward_io=nothing,
+        planner_name="BAR-POMDP", reward_function=adaptive_reward)
     (environment === nothing) != (transition_kernel === nothing) ||
         throw(ArgumentError("supply exactly one environment or transition_kernel"))
     if environment !== nothing
@@ -40,26 +51,30 @@ function simulate_adaptive(pomdp::DroneSurveillancePOMDP, policy, belief_updater
             fault_steps=environment === nothing ? nothing : environment.fault_steps,
             fault_actions=environment === nothing ? nothing : environment.fault_actions))
     if logger !== nothing && logger.terminal !== nothing
-        println(logger.terminal,"AR episode: H=",H,"; true states/faults below are evaluation-only")
+        println(logger.terminal,planner_name," episode: H=",H,"; true states/faults below are evaluation-only")
     end
     reward_io === nothing || (println(reward_io,"step,reward"); flush(reward_io))
     episode_start = time_ns()
     try
         while reason === nothing
-            planning_stats = @timed Int64(action(policy,b))
+            planning_stats = @timed begin
+                if policy isa RecedingHorizonRobustPolicy && logger !== nothing &&
+                   (logger.file !== nothing || (logger.terminal !== nothing && logger.terminal !== devnull))
+                    progress = event -> log_belief_generation!(logger,steps+1,event)
+                    Int64(action(policy,b;belief_progress=progress))
+                else
+                    Int64(action(policy,b))
+                end
+            end
             a = planning_stats.value
             a in actions(pomdp,s) || throw(ArgumentError("policy selected an unavailable action: $a"))
-            decision = policy isa AdaptiveRobustPolicy ? pending_robust_decision(policy) : nothing
-            episode_stage = policy isa AdaptiveRobustPolicy ? policy.stage : steps
-            lookahead = policy isa AdaptiveRobustPolicy ? planning_window(policy) : nothing
-            mode = policy isa AdaptiveRobustPolicy ? planning_mode(policy) : nothing
-            fit = policy isa AdaptiveRobustPolicy ? policy_fit_summary(policy) : nothing
+            (; decision, episode_stage, lookahead, mode, fit) = episode_planning_record(policy, steps)
             log_decision!(logger,pomdp,b,a,decision,steps+1;
                 episode_stage,lookahead,planning_mode=mode,fit)
             environment_stats = @timed begin
                 physical = environment === nothing ? nothing : physical_step(pomdp,environment,s,a,steps+1)
                 sp = physical === nothing ? rand(rng,transition_kernel(pomdp,s,a)) : physical.sp
-                r = adaptive_reward(pomdp,s,a,sp)
+                r = reward_function(pomdp,s,a,sp)
                 o = rand(rng,observation(pomdp,a,sp))
                 (; physical, sp, r, o)
             end
@@ -117,7 +132,7 @@ function simulate_adaptive(pomdp::DroneSurveillancePOMDP, policy, belief_updater
     episode_event(logger,:stop; reason,steps,total_reward,timing)
     if logger !== nothing && logger.terminal !== nothing
         println(logger.terminal,"Stopped: ",reason,"; steps=",steps,"; total reward=",total_reward)
-        println(logger.terminal,"N-step computation time (excludes reported compilation, logging and rendering): ",
+        println(logger.terminal,"N-step computation time (excludes reported compilation, between-phase logging and rendering): ",
             timing.computation_seconds," s; residual compilation: ",timing.compilation_seconds," s")
         flush(logger.terminal)
     end
@@ -150,7 +165,8 @@ function simulate_robust(pomdp::DroneSurveillancePOMDP, policy::AdaptiveRobustPo
         initial_state::AdaptiveState=initial_adaptive_state(pomdp),
         fault_steps=nothing, fault_actions=nothing, io::Union{Nothing,IO}=stdout,
         log_path=nothing, reward_csv_path=nothing, reward_chart_path=nothing,
-        detailed_log::Bool=true, top_k::Integer=3, timing_warmup_completed::Bool=false)
+        detailed_log::Bool=true, top_k::Integer=3, timing_warmup_completed::Bool=false,
+        run_settings=nothing)
     seed >= 0 || throw(ArgumentError("seed must be nonnegative"))
     top_k > 0 || throw(ArgumentError("top_k must be positive"))
     vf = policy.value_function
@@ -186,11 +202,13 @@ function simulate_robust(pomdp::DroneSurveillancePOMDP, policy::AdaptiveRobustPo
             planning_mode=planning_mode(policy),
             tied_action_rdn=policy.tied_action_rdn,tie_seed=policy.tie_seed,
             local_terminal_value=policy isa RecedingHorizonRobustPolicy ? :zero : :episode_terminal_zero,
-            epsilon=vf.epsilon,hdr_samples=vf.n_samples,hdr_seed=vf.seed,
+            uncertainty=vf.uncertainty,epsilon=vf.epsilon,
+            hdr_samples=vf.uncertainty == :pdf ? vf.n_samples : nothing,
+            hdr_seed=vf.uncertainty == :pdf ? vf.seed : nothing,run_settings,
             value_approximation=:finite_continuations,filtering=filtering_mode(policy),
+            rewards=(; collision=-1.0, ordinary=0.0, goal=1.0),
             particle_count=particle_budget(policy),
-            map=(;size=pomdp.size,start=Tuple(pomdp.region_A),goal=Tuple(pomdp.region_B),
-                  obstacles=Tuple.(pomdp.obstacles),camera=[collect(r) for r in eachrow(pomdp.camera.confusion)]))
+            map=episode_map_record(pomdp))
         result = simulate_adaptive(pomdp,policy,updater(policy),initial_belief;
             H,environment=env,initial_state,rng=observation_rng,logger,reward_io=reward_file)
         reward_chart_path === nothing || save_reward_chart(reward_chart_path,result.history)
