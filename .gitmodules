@@ -1,0 +1,3 @@
+[submodule "benchmarks/collision_avoidance"]
+	path = benchmarks/collision_avoidance
+	url = https://github.com/sisl/CollisionAvoidancePOMDPs.jl.git
