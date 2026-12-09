@@ -1,5 +1,7 @@
 [planning]
+simulation_budget_mode = "simulations" # "simulations" or "time_budget"
 simulations = 384
+simulation_time_budget_seconds = 1.0 # Per decision in "time_budget" mode.
 lookahead = 10
 seed = 1
 uncertainty = "cdf"

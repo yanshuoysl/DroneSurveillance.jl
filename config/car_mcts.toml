@@ -1,0 +1,38 @@
+# Run with: julia --project=. examples/run_car_mcts.jl --config config/car_mcts.toml
+[experiment]
+episodes = 1 # Each episode advances both seeds by one.
+
+[planning]
+lookahead = 10 # Number of planning stages per decision.
+budget = 80   # Nominal successor draws per decision, including revisits.
+radius = 0.1  # Fixed total-variation radius on nominal observation probabilities.
+# The nominal drone model assigns equal probability to feasible successors.
+seed = 1
+# Keep the K most probable hyperstates at each hypothetical observation.
+# Certificates apply to the resulting planning model. Use "exact" to disable truncation.
+particles = 128
+
+[filtering]
+particles = 128 # Set to "exact" or omit this key for exact real filtering.
+
+[simulation]
+episode_horizon = 150
+seed = 42
+
+[faults]
+max_faults = 2
+# Omit both arrays for a random schedule. For a fixed forward fault on step 3:
+# steps = [3]
+# actions = [1] # Forward 1, backward 2, left 3, right 4, clockwise 5, counterclockwise 6.
+
+[model]
+size = [5, 5]
+region_A = [1, 1]
+region_B = [5, 5]
+initial_heading = 0
+obstacles = [[3, 5]]
+
+[output]
+directory = "../test/output" # Relative to this config file.
+generate_gif = true # Save drone_steps.gif in a fresh directory for each episode.
+generate_jpgs = true # Save the decision and final-state frames under steps/.

@@ -33,6 +33,8 @@ Base.rand(rng::AbstractRNG, b::BAParticleBelief) = rand(rng, b.particles)
 struct RBAPolicy <: POMDPs.Policy
     model::DroneModel
     simulations::Int
+    simulation_budget_mode::Symbol
+    simulation_time_budget_seconds::Float64
     horizon::Int
     exploration::Float64
     particles::Int
@@ -40,14 +42,25 @@ struct RBAPolicy <: POMDPs.Policy
 end
 
 function RBAPolicy(model::DroneModel; simulations::Int=384, horizon::Int=10,
-                   exploration::Real=sqrt(2), particles::Int=128, seed::Int=1)
-    simulations > 0 || throw(ArgumentError("simulations must be positive"))
+                   exploration::Real=sqrt(2), particles::Int=128, seed::Int=1,
+                   simulation_budget_mode::Symbol=:simulations,
+                   simulation_time_budget_seconds::Real=1.0)
+    budget_seconds = Float64(simulation_time_budget_seconds)
+    if simulation_budget_mode === :simulations
+        simulations > 0 || throw(ArgumentError("simulations must be positive"))
+    elseif simulation_budget_mode === :time_budget
+        isfinite(budget_seconds) && budget_seconds > 0 ||
+            throw(ArgumentError("simulation_time_budget_seconds must be finite and positive"))
+    else
+        throw(ArgumentError("simulation_budget_mode must be simulations or time_budget"))
+    end
     horizon >= 0 || throw(ArgumentError("lookahead must be nonnegative"))
     particles > 0 || throw(ArgumentError("particle count must be positive"))
     seed >= 0 || throw(ArgumentError("planner seed must be nonnegative"))
     isfinite(Float64(exploration)) && exploration >= 0 ||
         throw(ArgumentError("exploration must be finite and nonnegative"))
-    return RBAPolicy(model, simulations, horizon, Float64(exploration), particles, seed)
+    return RBAPolicy(model, simulations, simulation_budget_mode, budget_seconds,
+                     horizon, Float64(exploration), particles, seed)
 end
 
 """Initialize the known start configuration, nominal mode, and all-two transition prior."""
@@ -151,20 +164,38 @@ function traverse!(rng, dynamics, root_model, node, s, depth, exploration, disco
     return value
 end
 
-"""Build a fresh UCT tree with Algorithm 4, then return the greedy action and root statistics."""
+"""Build a fresh UCT tree with Algorithm 4 and return the greedy action and simulation statistics."""
 function search(p::RBAPolicy, b::BAParticleBelief; limit::Int=p.horizon,
-                rng::AbstractRNG=MersenneTwister(p.seed))
+                rng::AbstractRNG=MersenneTwister(p.seed), clock=time_ns)
     0 <= limit <= p.horizon || throw(ArgumentError("invalid search depth limit"))
     any(DS.is_terminal, b.particles) && throw(ArgumentError("search requires active particles"))
     dynamics = DroneDynamics(p.model)
     root = HistoryNode(length(POMDPs.actions(p.model)))
     discount = POMDPs.discount(p.model)
-    for _ in 1:p.simulations
+    function run_simulation!()
         s = rand(rng, b)
         traverse!(rng, dynamics, RootModel(s.counts), root, s, limit, p.exploration, discount)
     end
+
+    started_at = clock()
+    if p.simulation_budget_mode === :simulations
+        for _ in 1:p.simulations
+            run_simulation!()
+        end
+        simulations_completed = p.simulations
+        simulation_elapsed_seconds = (clock() - started_at) / 1e9
+    else
+        simulations_completed = 0
+        simulation_elapsed_seconds = 0.0
+        # Finish the current trajectory before checking the deadline.
+        while limit > 0 && simulation_elapsed_seconds < p.simulation_time_budget_seconds
+            run_simulation!()
+            simulations_completed += 1
+            simulation_elapsed_seconds = (clock() - started_at) / 1e9
+        end
+    end
     a = rand(rng, findall(==(maximum(root.values)), root.values))
-    return (; action=a, root)
+    return (; action=a, root, simulations_completed, simulation_elapsed_seconds)
 end
 
 POMDPs.action(p::RBAPolicy, b::BAParticleBelief) = search(p, b).action
@@ -213,14 +244,18 @@ mutable struct EpisodePolicy <: POMDPs.Policy
     remaining::Int
     rng::MersenneTwister
     decision::Union{Nothing,NamedTuple}
+    simulations_completed::Int
 end
 
 function POMDPs.action(p::EpisodePolicy, b::BAParticleBelief)
     lookahead = min(p.remaining, p.policy.horizon)
-    a, root = search(p.policy, b; limit=lookahead, rng=p.rng)
+    result = search(p.policy, b; limit=lookahead, rng=p.rng)
+    a, root = result.action, result.root
     action_results = [(; action, value, visits=root.action_visits[action])
                       for (action, value) in enumerate(root.values)]
-    p.decision = (; stage=0, value=root.values[a], selection_gap=nothing, action_results)
+    p.decision = (; stage=0, value=root.values[a], selection_gap=nothing, action_results,
+        result.simulations_completed, result.simulation_elapsed_seconds)
+    p.simulations_completed += result.simulations_completed
     p.remaining -= 1
     return a
 end
@@ -237,12 +272,15 @@ function DS.log_decision!(logger, p::DroneModel, b::BAParticleBelief, a, decisio
     DS.episode_event(logger, :decision; step, stage=decision.stage,
         episode_stage, lookahead, planning_mode, planning_fit=fit,
         action=a, available_actions=collect(POMDPs.actions(p)), selection_gap=decision.selection_gap,
+        decision.simulations_completed, decision.simulation_elapsed_seconds,
         candidates, selected_rows=nothing, prior=nothing, boundary_risks=nothing)
     if logger.terminal !== nothing
         println(logger.terminal, "Step ", step, ": action=", a, " (", DS.action_name(a), ")",
             "; episode_stage=", episode_stage, ", L=", lookahead)
         println(logger.terminal, "  action values: ", [(c.action, round(c.value; digits=6)) for c in candidates])
         println(logger.terminal, "  action visits: ", [(c.action, c.visits) for c in candidates])
+        println(logger.terminal, "  simulations: ", decision.simulations_completed,
+            " in ", round(decision.simulation_elapsed_seconds; digits=6), " s")
         flush(logger.terminal)
     end
     return nothing
@@ -267,14 +305,15 @@ function simulate_r_ba_pomcp(p::RBAPolicy; H::Int=100, N_f::Int=2, seed::Int=42,
                                     schedule_rng, fault_rng)
     DS.episode_event(logger, :configuration; seed, N_f, episode_horizon=H,
         planning_mode=:r_ba_pomcp, planning_lookahead=p.horizon,
-        simulations=p.simulations, planner_seed=p.seed, exploration=p.exploration,
+        simulations=p.simulations, p.simulation_budget_mode, p.simulation_time_budget_seconds,
+        planner_seed=p.seed, exploration=p.exploration,
         rewards=(; collision=-1.0, ordinary=0.0, goal=1.0),
         filtering=:rejection_sampling, particle_count=p.particles, map=DS.episode_map_record(p.model))
-    policy = EpisodePolicy(p, H, MersenneTwister(p.seed), nothing)
+    policy = EpisodePolicy(p, H, MersenneTwister(p.seed), nothing, 0)
     result = DS.simulate_adaptive(p.model, policy, POMDPs.updater(p), belief;
         H, environment=env, initial_state, rng=observation_rng, logger, reward_io,
         planner_name="R-BA-POMCP", reward_function=transition_reward)
-    return (; result..., fault_steps=env.fault_steps)
+    return (; result..., fault_steps=env.fault_steps, policy.simulations_completed)
 end
 
 end # module

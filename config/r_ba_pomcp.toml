@@ -1,5 +1,7 @@
 [planning]
-simulations = 384
+simulation_budget_mode = "simulations" # "simulations" or "time_budget"
+simulations = 384 # Used in "simulations" mode.
+simulation_time_budget_seconds = 1.0 # Per decision in "time_budget" mode.
 lookahead = 10
 seed = 1
 exploration = 1.4142135623730951

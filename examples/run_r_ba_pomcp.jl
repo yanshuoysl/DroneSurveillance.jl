@@ -36,7 +36,8 @@ function run_r_ba_pomcp_example(path::AbstractString; io=stdout)
     document = TOML.parsefile(config_path)
     check_config_keys(document, ("model", "planning", "filtering", "simulation", "faults", "output"), "config")
     section(name, keys) = check_config_keys(get(document, name, Dict()), keys, "[$name]")
-    plan = section("planning", ("simulations", "lookahead", "seed", "exploration"))
+    plan = section("planning", ("simulations", "simulation_budget_mode", "simulation_time_budget_seconds",
+        "lookahead", "seed", "exploration"))
     filtering = section("filtering", ("particles",))
     sim = section("simulation", ("episode_horizon", "seed"))
     faults = section("faults", ("max_faults", "steps", "actions"))
@@ -44,6 +45,8 @@ function run_r_ba_pomcp_example(path::AbstractString; io=stdout)
     grid = section("model", ("size", "region_A", "region_B", "initial_heading", "obstacles"))
     model = haskey(document, "model") ? ba_example_model(grid) : adaptive_example_model()
     policy = RBAPOMCP.RBAPolicy(model; simulations=config_value(plan, "simulations", Int, 384),
+        simulation_budget_mode=Symbol(config_value(plan, "simulation_budget_mode", String, "simulations")),
+        simulation_time_budget_seconds=config_value(plan, "simulation_time_budget_seconds", Real, 1.0),
         horizon=config_value(plan, "lookahead", Int, 10), seed=config_value(plan, "seed", Int, 1),
         exploration=config_value(plan, "exploration", Real, sqrt(2)),
         particles=config_value(filtering, "particles", Int, 128))

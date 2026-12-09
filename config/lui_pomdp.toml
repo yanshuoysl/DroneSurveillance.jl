@@ -1,0 +1,37 @@
+[experiment]
+episodes = 1
+
+[learning]
+trajectories = 20 # Optimistic trajectories per independently trained trial.
+seed = 100042      # Training-only simulator seed stream.
+semantics = "paper" # "reference" reproduces the released Java update and explorer ordering.
+epsilon = 0.0001
+prior_strength = [5, 10]
+strength_cap = [20, 30] # Paper's low-cap changing-environment setting. Omit for uncapped learning.
+exploration_weight = 0.8
+
+[planning]
+seed = 1
+
+[simulation]
+episode_horizon = 150 # Step limit for the simulator and the finite-horizon reward objective.
+seed = 42 # Trial i uses the same evaluation seed as BAR-POMCP trial i.
+
+[faults]
+max_faults = 2
+# Omit both arrays to sample the schedule, as in BAR-POMCP.
+# steps = [3]
+# actions = [1] # Forward 1, backward 2, left 3, right 4, clockwise 5, counterclockwise 6.
+
+[model]
+#size = [10, 10]
+#region_A = [1, 1]
+#region_B = [5, 5]
+#initial_heading = 0
+#obstacles = [[3, 5]]
+
+[output]
+# directory = "../test/output/lui_pomdp_episode"
+directory = "../test/output"
+generate_gif = true
+generate_jpgs = true

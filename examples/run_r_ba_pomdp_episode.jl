@@ -51,10 +51,12 @@ function run_r_ba_pomcp_experiment(path::AbstractString)
     successes = 0
     total_wall_seconds = 0.0
     total_planning_seconds = 0.0
+    trials_with_steps = 0
+    sum_trial_core_wall_means = 0.0
     mktempdir() do temporary
         episode_config = joinpath(temporary, "episode.toml")
         open(episodes_path, "w") do csv
-            println(csv, "episode,simulation_seed,planner_seed,success,termination,steps,total_reward,episode_wall_seconds,planning_seconds,run_folder,scheduled_fault_steps,fault_description")
+            println(csv, "episode,simulation_seed,planner_seed,success,termination,steps,total_reward,episode_wall_seconds,planning_seconds,run_folder,scheduled_fault_steps,fault_description,core_wall_seconds_per_step,simulations_completed")
             flush(csv)
             for episode in 1:episodes
                 simulation_seed = first_simulation_seed + (episode - 1)
@@ -71,13 +73,20 @@ function run_r_ba_pomcp_experiment(path::AbstractString)
                 # Use the simulator's wall time from the episode loop through termination.
                 wall_seconds = result.timing.episode_wall_seconds
                 planning_seconds = result.timing.planning_seconds
+                core_wall_seconds_per_step = nothing
+                if result.steps > 0
+                    core_wall_seconds_per_step = result.timing.core_wall_seconds / result.steps
+                    trials_with_steps += 1
+                    sum_trial_core_wall_means += core_wall_seconds_per_step
+                end
                 successes += success
                 total_wall_seconds += wall_seconds
                 total_planning_seconds += planning_seconds
                 println(csv, join((episode, simulation_seed, planner_seed, Int(success),
                     result.reason, result.steps, result.total_reward, wall_seconds, planning_seconds,
                     basename(result.output_directory), join(result.fault_steps, ' '),
-                    r_ba_fault_description(result.history)), ','))
+                    r_ba_fault_description(result.history), something(core_wall_seconds_per_step, ""),
+                    result.simulations_completed), ','))
                 flush(csv)
                 println("Episode ", episode, "/", episodes, " ended with ", result.reason,
                     " in ", round(wall_seconds; digits=3), " s")
@@ -88,10 +97,13 @@ function run_r_ba_pomcp_experiment(path::AbstractString)
     success_rate = successes / episodes
     average_episode_wall_seconds = total_wall_seconds / episodes
     average_planning_seconds = total_planning_seconds / episodes
+    mean_trial_step_core_wall_seconds = iszero(trials_with_steps) ? nothing :
+        sum_trial_core_wall_means / trials_with_steps
     open(summary_path, "w") do csv
-        println(csv, "episodes,successes,failures,success_rate,average_episode_wall_seconds,average_planning_seconds")
+        println(csv, "episodes,successes,failures,success_rate,average_episode_wall_seconds,average_planning_seconds,mean_trial_step_core_wall_seconds")
         println(csv, join((episodes, successes, episodes - successes, success_rate,
-            average_episode_wall_seconds, average_planning_seconds), ','))
+            average_episode_wall_seconds, average_planning_seconds,
+            something(mean_trial_step_core_wall_seconds, "")), ','))
     end
     println("Successes: ", successes, "/", episodes, ". Average episode time: ",
         round(average_episode_wall_seconds; digits=3), " s")

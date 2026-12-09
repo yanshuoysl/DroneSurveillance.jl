@@ -1,0 +1,23 @@
+[experiment]
+episodes = 100
+# Inherit the simulation seed, episode horizon, and fault setup from this benchmark.
+bar_pomcp_config = "bar_pomcp_episode.toml"
+
+[planning]
+lookahead = 10
+budget = 80 # Nominal successor draws per decision.
+radius = 0.1 # Fixed total-variation radius.
+seed = 1
+particles = 128 # Use "exact" to disable truncation of hypothetical beliefs.
+
+[filtering]
+particles = 128 # Use "exact" for exact real filtering.
+
+# Trial i uses the same simulator seed and scheduled faults as BAR-POMCP trial i.
+# To repeat one schedule across all trials of both benchmarks, set [faults].steps
+# and [faults].actions in the BAR-POMCP config referenced above.
+
+[output]
+directory = "../test/output/car_mcts_episode"
+generate_gif = true
+generate_jpgs = true

@@ -14,6 +14,20 @@ function episode_fault_description(history)
     return isempty(descriptions) ? "No fault occurred" : join(descriptions, ". ")
 end
 
+function write_bar_pomcp_batch_summary(path, completed; successes, total_wall_seconds,
+        total_planning_seconds, trials_with_steps, sum_trial_core_wall_means)
+    mean_trial_step_core_wall_seconds = iszero(trials_with_steps) ? nothing :
+        sum_trial_core_wall_means / trials_with_steps
+    mktemp(dirname(path)) do temporary, csv
+        println(csv, "episodes,successes,failures,success_rate,average_episode_wall_seconds,average_planning_seconds,mean_trial_step_core_wall_seconds")
+        println(csv, join((completed, successes, completed - successes, successes / completed,
+            total_wall_seconds / completed, total_planning_seconds / completed,
+            something(mean_trial_step_core_wall_seconds, "")), ','))
+        close(csv)
+        Base.Filesystem.rename(temporary, path)
+    end
+end
+
 function run_bar_pomcp_experiment(path=DEFAULT_BAR_POMCP_EPISODE_CONFIG)
     config_path = abspath(path)
     episode_settings = TOML.parsefile(config_path)
@@ -50,10 +64,12 @@ function run_bar_pomcp_experiment(path=DEFAULT_BAR_POMCP_EPISODE_CONFIG)
     successes = 0
     total_wall_seconds = 0.0
     total_planning_seconds = 0.0
+    trials_with_steps = 0
+    sum_trial_core_wall_means = 0.0
     mktempdir() do temporary
         episode_config = joinpath(temporary, "episode.toml")
         open(episodes_path, "w") do csv
-            println(csv, "episode,simulation_seed,planner_seed,success,termination,steps,total_reward,episode_wall_seconds,planning_seconds,run_folder,fault_description")
+            println(csv, "episode,simulation_seed,planner_seed,success,termination,steps,total_reward,episode_wall_seconds,planning_seconds,run_folder,fault_description,core_wall_seconds_per_step,simulations_completed")
             flush(csv)
             for episode in 1:episodes
                 simulation_seed = first_simulation_seed + (episode - 1)
@@ -68,28 +84,30 @@ function run_bar_pomcp_experiment(path=DEFAULT_BAR_POMCP_EPISODE_CONFIG)
                 success = result.reason == :goal
                 wall_seconds = result.timing.episode_wall_seconds
                 planning_seconds = result.timing.planning_seconds
+                core_wall_seconds_per_step = nothing
+                if result.steps > 0
+                    core_wall_seconds_per_step = result.timing.core_wall_seconds / result.steps
+                    trials_with_steps += 1
+                    sum_trial_core_wall_means += core_wall_seconds_per_step
+                end
                 successes += success
                 total_wall_seconds += wall_seconds
                 total_planning_seconds += planning_seconds
                 println(csv, join((episode, simulation_seed, planner_seed, Int(success),
                     result.reason, result.steps, result.total_reward, wall_seconds,
                     planning_seconds, basename(result.output_directory),
-                    episode_fault_description(result.history)), ','))
+                    episode_fault_description(result.history), something(core_wall_seconds_per_step, ""),
+                    result.simulations_completed), ','))
                 flush(csv)
+                write_bar_pomcp_batch_summary(summary_path, episode; successes, total_wall_seconds,
+                    total_planning_seconds, trials_with_steps, sum_trial_core_wall_means)
                 println("Episode ", episode, "/", episodes, " ended with ", result.reason,
                     " in ", round(wall_seconds; digits=3), " s")
             end
         end
     end
 
-    success_rate = successes / episodes
     average_episode_wall_seconds = total_wall_seconds / episodes
-    average_planning_seconds = total_planning_seconds / episodes
-    open(summary_path, "w") do csv
-        println(csv, "episodes,successes,failures,success_rate,average_episode_wall_seconds,average_planning_seconds")
-        println(csv, join((episodes, successes, episodes - successes, success_rate,
-            average_episode_wall_seconds, average_planning_seconds), ','))
-    end
     println("Successes: ", successes, "/", episodes, ". Average episode time: ",
         round(average_episode_wall_seconds; digits=3), " s")
     println("Saved summary to ", summary_path)

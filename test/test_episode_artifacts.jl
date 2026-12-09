@@ -43,7 +43,7 @@ end
         timing = JSON.parsefile(result.timing_path)
         components = Dict(entry["component"] => entry for entry in timing["components"])
         @test components["search"]["calls"] == components["exact_posterior"]["calls"] == 1
-        @test components["simulate"]["calls"] == components["root_sample"]["calls"] == 24
+        @test result.simulations_completed == components["simulate"]["calls"] == components["root_sample"]["calls"] == 24
         @test components["backup"]["calls"] == components["tree_step"]["calls"] == 24
         @test components["rollout"]["calls"] > 0
         @test components["row_lookup"]["calls"] == components["tree_step"]["calls"] + components["rollout_step"]["calls"]

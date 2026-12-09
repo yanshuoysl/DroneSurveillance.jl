@@ -1,0 +1,29 @@
+[experiment]
+episodes = 100
+
+[learning]
+trajectories = 20 # K: number of trajectories
+seed = 100042
+semantics = "paper"
+epsilon = 0.0001
+prior_strength = [5, 10]
+strength_cap = [20, 30]
+exploration_weight = 0.8
+
+[planning]
+seed = 1
+
+[simulation]
+episode_horizon = 150
+seed = 42 # Evaluation seeds 42 through 141, matching the BAR-POMCP episode config.
+
+[faults]
+max_faults = 2
+# Omit both arrays for random fault schedules, as in BAR-POMCP.
+# steps = [3]
+# actions = [1]
+
+[output]
+directory = "../test/output/lui_pomdp_episode"
+generate_gif = true
+generate_jpgs = true

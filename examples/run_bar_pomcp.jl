@@ -42,7 +42,8 @@ function run_bar_pomcp_example(path=DEFAULT_BAR_POMCP_CONFIG; io=stdout, profile
     document = TOML.parsefile(config_path)
     check_config_keys(document, ("model", "planning", "filtering", "simulation", "faults", "timing", "output"), "config")
     section(name, keys) = check_config_keys(get(document, name, Dict()), keys, "[$name]")
-    plan = section("planning", ("simulations", "lookahead", "seed", "uncertainty", "epsilon", "exploration", "pdf_samples"))
+    plan = section("planning", ("simulations", "simulation_budget_mode", "simulation_time_budget_seconds",
+        "lookahead", "seed", "uncertainty", "epsilon", "exploration", "pdf_samples"))
     filtering = section("filtering", ("particles",))
     sim = section("simulation", ("episode_horizon", "seed"))
     faults = section("faults", ("max_faults", "steps", "actions"))
@@ -70,6 +71,8 @@ function run_bar_pomcp_example(path=DEFAULT_BAR_POMCP_CONFIG; io=stdout, profile
             initial_heading=config_value(grid, "initial_heading", Int, 0))
     end
     policy = BARPolicy(model; simulations=config_value(plan, "simulations", Int, 384),
+        simulation_budget_mode=Symbol(config_value(plan, "simulation_budget_mode", String, "simulations")),
+        simulation_time_budget_seconds=config_value(plan, "simulation_time_budget_seconds", Real, 1.0),
         horizon=config_value(plan, "lookahead", Int, 4), seed=config_value(plan, "seed", Int, 1),
         uncertainty=Symbol(config_value(plan, "uncertainty", String, "cdf")),
         epsilon=config_value(plan, "epsilon", Real, 0.05),

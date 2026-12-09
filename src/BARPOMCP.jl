@@ -140,6 +140,8 @@ end
 struct BARPolicy <: POMDPs.Policy
     model::DS.DroneSurveillancePOMDP
     simulations::Int
+    simulation_budget_mode::Symbol
+    simulation_time_budget_seconds::Float64
     horizon::Int
     exploration::Float64
     epsilon::Float64
@@ -153,8 +155,18 @@ end
 """Replan from the observation belief at each decision. Set particles=nothing for exact real filtering."""
 function BARPolicy(model; simulations::Int=256, horizon::Int=5, exploration::Real=sqrt(2),
                    epsilon::Real=0.05, uncertainty::Symbol=:cdf, hdr_samples::Int=512,
-                   seed::Int=42, particles::Union{Nothing,Int}=128)
-    simulations > 0 && horizon > 0 || throw(ArgumentError("simulations and horizon must be positive"))
+                   seed::Int=42, particles::Union{Nothing,Int}=128,
+                   simulation_budget_mode::Symbol=:simulations, simulation_time_budget_seconds::Real=1.0)
+    budget_seconds = Float64(simulation_time_budget_seconds)
+    if simulation_budget_mode === :simulations
+        simulations > 0 || throw(ArgumentError("simulations must be positive"))
+    elseif simulation_budget_mode === :time_budget
+        isfinite(budget_seconds) && budget_seconds > 0 ||
+            throw(ArgumentError("simulation_time_budget_seconds must be finite and positive"))
+    else
+        throw(ArgumentError("simulation_budget_mode must be simulations or time_budget"))
+    end
+    horizon > 0 || throw(ArgumentError("horizon must be positive"))
     isfinite(exploration) && exploration >= 0 || throw(ArgumentError("invalid exploration constant"))
     0 < epsilon < 1 || throw(ArgumentError("epsilon must lie between zero and one"))
     seed >= 0 || throw(ArgumentError("seed must be nonnegative"))
@@ -163,8 +175,8 @@ function BARPolicy(model; simulations::Int=256, horizon::Int=5, exploration::Rea
     uncertainty == :pdf && DS.check_hdr_settings(epsilon, hdr_samples)
     rng = MersenneTwister(seed)
     filter = BARUpdater(DS.ExactAdaptiveUpdater(model), particles, MersenneTwister(rand(rng,UInt)))
-    return BARPolicy(model, simulations, horizon, exploration, epsilon, uncertainty, hdr_samples,
-                     seed, rng, filter)
+    return BARPolicy(model, simulations, simulation_budget_mode, budget_seconds, horizon,
+                     exploration, epsilon, uncertainty, hdr_samples, seed, rng, filter)
 end
 
 BARUncertaintySet(policy::BARPolicy) = BARUncertaintySet(policy.model, policy.uncertainty,
@@ -366,7 +378,9 @@ function simulate!(policy, cache, node, s, depth, limit, state_key=DS.freeze_hyp
 end
 
 """
-Build a fresh tree and return its root, greedy action, and filter-ready selected rows.
+Build a fresh tree and return its root, greedy action, filter-ready selected rows,
+and count of completed simulations. In time-budget mode, check elapsed simulation
+time after each complete trajectory.
 The root retains all input belief weights. Descendants use empirical frequencies of
 simulated hyperstates arriving at that action/observation history. A new leaf
 uses a uniform-action rollout under the model selected for its parent action.
@@ -377,7 +391,8 @@ have zero continuation value. Pass BARUncertaintySet(policy) as a third argument
 to supply the row regions.
 """
 function search(policy::BARPolicy, b::DS.ExactAdaptiveBelief,
-                set::BARUncertaintySet=BARUncertaintySet(policy); limit::Int=policy.horizon, profile=nothing)
+                set::BARUncertaintySet=BARUncertaintySet(policy); limit::Int=policy.horizon,
+                profile=nothing, clock=time_ns)
     states, root, distribution, cache = @measure_component profile :search_setup begin
         set.model === policy.model || throw(ArgumentError("uncertainty set belongs to a different model"))
         1 <= limit <= policy.horizon || throw(ArgumentError("invalid search depth limit"))
@@ -388,12 +403,27 @@ function search(policy::BARPolicy, b::DS.ExactAdaptiveBelief,
         distribution = DS.Distributions.Categorical(weights)
         (states, root, distribution, SearchCache(root, profile))
     end
-    for _ in 1:policy.simulations
+    function run_simulation!()
         key, s = @measure_component profile :root_sample begin
             key = states[rand(policy.rng, distribution)]
             (key, DS.thaw_hyperstate(key))
         end
         @measure_component profile :simulate simulate!(policy, cache, root, s, 0, limit, key)
+    end
+    if policy.simulation_budget_mode === :simulations
+        for _ in 1:policy.simulations
+            run_simulation!()
+        end
+        simulations_completed = policy.simulations
+    else
+        started_at = clock()
+        simulations_completed = 0
+        elapsed_seconds = 0.0
+        while elapsed_seconds < policy.simulation_time_budget_seconds
+            run_simulation!()
+            simulations_completed += 1
+            elapsed_seconds = (clock() - started_at) / 1e9
+        end
     end
     a = @measure_component profile :root_action begin
         qs = [b.q for b in root.branches]
@@ -402,7 +432,7 @@ function search(policy::BARPolicy, b::DS.ExactAdaptiveBelief,
     model = root.branches[a]
     rows = @measure_component profile :filter_rows Dict(DS.thaw_hyperstate(k) => selected_row(model, k, a, profile)
                                                        for k in states if k.outcome == DS.ACTIVE_STATE)
-    return (; action=a, root, rows)
+    return (; action=a, root, rows, simulations_completed)
 end
 
 function prepare_search!(policy, belief, limit, profile=nothing)
@@ -418,6 +448,7 @@ mutable struct EpisodePolicy{T} <: POMDPs.Policy
     remaining::Int
     decision::Union{Nothing,NamedTuple}
     profile::T
+    simulations_completed::Int
 end
 function POMDPs.action(p::EpisodePolicy, b::DS.ExactAdaptiveBelief)
     lookahead = min(p.remaining, p.policy.horizon)
@@ -426,6 +457,7 @@ function POMDPs.action(p::EpisodePolicy, b::DS.ExactAdaptiveBelief)
                       for (action, branch) in enumerate(result.root.branches)]
     p.decision = (; stage=0, lookahead, value=result.root.branches[result.action].q,
         selection_gap=nothing, selected_rows=p.policy.filter.exact._pending, action_results)
+    p.simulations_completed += result.simulations_completed
     p.remaining -= 1
     return result.action
 end
@@ -449,7 +481,8 @@ function simulate_bar_pomcp(policy::BARPolicy; H::Int=30, N_f::Int=2, seed::Int=
         particles = policy.filter.particles
         DS.episode_event(logger, :configuration; seed, N_f, episode_horizon=H,
             planning_mode=:bar_pomcp, planning_lookahead=policy.horizon,
-            simulations=policy.simulations, planner_seed=policy.seed,
+            simulations=policy.simulations, policy.simulation_budget_mode, policy.simulation_time_budget_seconds,
+            planner_seed=policy.seed,
             uncertainty=policy.uncertainty, epsilon=policy.epsilon, exploration=policy.exploration,
             hdr_samples=policy.uncertainty == :pdf ? policy.hdr_samples : nothing,
             rewards=(; collision=-1.0, ordinary=0.0, goal=1.0),
@@ -459,11 +492,12 @@ function simulate_bar_pomcp(policy::BARPolicy; H::Int=30, N_f::Int=2, seed::Int=
     profile = profile_components ? component_timers() : nothing
     filter = policy.filter
     updater = profile === nothing ? filter : BARUpdater(filter.exact, filter.particles, filter.rng, profile)
-    result = DS.simulate_adaptive(policy.model, EpisodePolicy(policy,H,nothing,profile), updater,
+    episode_policy = EpisodePolicy(policy, H, nothing, profile, 0)
+    result = DS.simulate_adaptive(policy.model, episode_policy, updater,
         initial_belief; H, environment=env, initial_state, rng=observation_rng, logger, reward_io,
         planner_name="BAR-POMCP", reward_function=transition_reward)
-    profile === nothing && return result
-    return (; result..., timing=(; result.timing..., components=component_report(profile)))
+    timing = profile === nothing ? result.timing : (; result.timing..., components=component_report(profile))
+    return (; result..., timing, episode_policy.simulations_completed)
 end
 
 end # module

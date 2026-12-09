@@ -5,6 +5,34 @@ if !isdefined(@__MODULE__, :BARPOMCP)
     include(joinpath(@__DIR__, "..", "src", "BARPOMCP.jl"))
 end
 
+@testset "BAR-POMCP simulation budget modes" begin
+    DS = DroneSurveillanceAdaptive
+    model = DS.DroneSurveillancePOMDP(size=(3,3), region_B=(1,3), obstacles=DS.DSPos[])
+    belief = DS.ExactAdaptiveBelief(model)
+    fixed = BARPOMCP.BARPolicy(model; simulations=3, horizon=2,
+        simulation_budget_mode=:simulations, simulation_time_budget_seconds=0.0)
+    counted = BARPOMCP.search(fixed, belief; clock=() -> error("fixed-count search read the clock"))
+    @test counted.simulations_completed == counted.root.visits == 3
+
+    timed = BARPOMCP.BARPolicy(model; simulations=1, horizon=2,
+        simulation_budget_mode=:time_budget, simulation_time_budget_seconds=1.0)
+    ticks = UInt[0, 400_000_000, 800_000_000, 1_000_000_000]
+    budgeted = BARPOMCP.search(timed, belief; clock=() -> popfirst!(ticks))
+    @test isempty(ticks)
+    @test budgeted.simulations_completed == budgeted.root.visits == 3
+    @test budgeted.action == counted.action
+    @test [(x.q, x.visits) for x in budgeted.root.branches] == [(x.q, x.visits) for x in counted.root.branches]
+
+    ticks = UInt[0, 1_200_000_000]
+    @test BARPOMCP.search(timed, belief; clock=() -> popfirst!(ticks)).simulations_completed == 1
+    @test isempty(ticks)
+    @test BARPOMCP.simulate_bar_pomcp(timed; H=0, N_f=0).simulations_completed == 0
+    @test_throws ArgumentError BARPOMCP.BARPolicy(model; simulations=0)
+    @test_throws ArgumentError BARPOMCP.BARPolicy(model; simulation_budget_mode=:unknown)
+    @test_throws ArgumentError BARPOMCP.BARPolicy(model; simulation_budget_mode=:time_budget,
+        simulation_time_budget_seconds=0.0)
+end
+
 @testset "BAR-POMCP one-step signed reward backup" begin
     DS = DroneSurveillanceAdaptive
     p = DS.DroneSurveillancePOMDP(size=(3,3), region_B=(1,2), obstacles=DS.DSPos[])
