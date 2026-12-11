@@ -1,3 +1,6 @@
 [submodule "benchmarks/collision_avoidance"]
 	path = benchmarks/collision_avoidance
 	url = https://github.com/yanshuoysl/CollisionAvoidancePOMDPs.jl.git
+[submodule "benchmarks/fba-pomdp"]
+	path = benchmarks/fba-pomdp
+	url = https://github.com/yanshuoysl/fba-pomdp.git
