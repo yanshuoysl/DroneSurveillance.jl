@@ -34,8 +34,8 @@ end
 # An observation is the observable successor label for a fixed belief/action.
 # Its conditional distribution over complete hyperstates is fixed under the
 # nominal drone model. Nature perturbs only the probabilities of these labels.
-struct Prediction
-    prior::DS.ExactAdaptiveBelief          # predicted hyperstates before observing
+struct Prediction{B}
+    prior::B                              # predicted belief before observing
     probabilities::Vector{Float64}        # complete nominal observation row
     supported::BitVector                  # mathematical support, even after underflow
 end
@@ -123,21 +123,26 @@ mutable struct ActionBounds
     pruned::Bool
 end
 
-struct Node
-    belief::DS.ExactAdaptiveBelief
+struct Node{B}
+    belief::B
     remaining::Int
     rewards::Vector{Float64}
+    continuation_lower::Float64
+    continuation_upper::Float64
     bounds::Vector{ActionBounds}
-    predictions::Vector{Union{Nothing,Prediction}}
-    children::Vector{Dict{Int,Node}}
+    predictions::Vector{Union{Nothing,Prediction{B}}}
+    children::Vector{Dict{Int,Node{B}}}
 end
 
 function Node(model, belief, remaining)
-    rewards = stage_rewards(model, belief)
-    omitted = remaining - 1
-    bounds = [ActionBounds(r, r - omitted, r + omitted, false) for r in rewards]
-    return Node(belief, remaining, rewards, bounds, fill(nothing, DS.N_ACTIONS),
-                [Dict{Int,Node}() for _ in rewards])
+    return Node(belief, remaining, stage_rewards(model, belief), 1-remaining, remaining-1, 1.0)
+end
+
+function Node(belief::B, remaining, rewards, lower, upper, discount) where B
+    bounds = [ActionBounds(r, r + discount*lower, r + discount*upper, false) for r in rewards]
+    predictions = Vector{Union{Nothing,Prediction{B}}}(nothing, length(rewards))
+    return Node{B}(belief, remaining, rewards, lower, upper, bounds, predictions,
+                   [Dict{Int,Node{B}}() for _ in rewards])
 end
 
 function maximum_bound(node, field)
@@ -146,7 +151,10 @@ end
 
 function best_action(node, field, rng)
     best = maximum_bound(node, field)
-    return rand(rng, findall(b -> !b.pruned && getproperty(b, field) == best, node.bounds))
+    # Beliefs with equivalent weights can sum in different orders. Break
+    # numerical ties during exploration without changing the projected argmax.
+    threshold = field === :upper ? best - 8eps(max(1.0, abs(best))) : best
+    return rand(rng, findall(b -> !b.pruned && getproperty(b, field) >= threshold, node.bounds))
 end
 
 function certify(node)
@@ -155,7 +163,7 @@ function certify(node)
                eachindex(node.bounds)), a
 end
 
-function backup!(node, a, radius)
+function backup!(node, a, radius, discount=1.0)
     prediction = node.predictions[a]
     row = prediction.probabilities
     children = node.children[a]
@@ -168,11 +176,11 @@ function backup!(node, a, radius)
     supported = trues(length(p))
     supported[end] = length(indices) < count(prediction.supported)
     bounds = node.bounds[a]
-    for (field, missing_value) in ((:projected, 0), (:lower, 1-node.remaining),
-                                  (:upper, node.remaining-1))
+    for (field, missing_value) in ((:projected, 0.0), (:lower, node.continuation_lower),
+                                  (:upper, node.continuation_upper))
         values = [maximum_bound(children[i], field) for i in indices]
         push!(values, missing_value)
-        setproperty!(bounds, field, node.rewards[a] + tv_minimum(p, values, radius, supported))
+        setproperty!(bounds, field, node.rewards[a] + discount*tv_minimum(p, values, radius, supported))
     end
     best_lower = maximum_bound(node, :lower)
     for b in node.bounds
@@ -227,10 +235,10 @@ function CARPolicy(model; horizon::Int=2, budget::Int=80, radius::Real=0.1,
     return CARPolicy(model, horizon, budget, Float64(radius), planning_particles, seed, rng, filter)
 end
 
-function decision(root, a, certified, samples, certificate_model)
-    bounds = [(; action=i, b.projected, b.lower, b.upper, b.pruned)
-              for (i, b) in enumerate(root.bounds)]
-    return (; action=a, certified, certificate_model, samples, lower=bounds[a].lower, upper=bounds[a].upper,
+function decision(root, actions, a, certified, samples, certificate_model)
+    bounds = [(; action, b.projected, b.lower, b.upper, b.pruned)
+              for (action, b) in zip(actions, root.bounds)]
+    return (; action=actions[a], certified, certificate_model, samples, lower=bounds[a].lower, upper=bounds[a].upper,
             projected=bounds[a].projected, bounds)
 end
 
@@ -244,38 +252,58 @@ function search(policy::CARPolicy, belief::DS.ExactAdaptiveBelief; horizon=polic
     isempty(POMDPs.actions(model, belief)) && throw(ArgumentError("terminal belief has no decision"))
     root = Node(model, belief, horizon)
     certificate_model = isnothing(policy.planning_particles) ? :exact_belief_mdp : :top_k_belief_mdp
+    return search_tree(policy, root, 1:DS.N_ACTIONS, certificate_model)
+end
+
+successor_prediction(policy::CARPolicy, belief, a) = predict(policy.model, belief, a)
+
+function successor_node(policy::CARPolicy, prediction, a, i, remaining)
+    o = POMDPs.observations(policy.model)[i]
+    belief = condition(policy.model, prediction, a, o; particles=policy.planning_particles)
+    return Node(policy.model, belief, remaining)
+end
+
+function search_tree(policy, root, actions, certificate_model; discount=1.0,
+                     budget=policy.budget, within_time=() -> true, certify_on_exit=false)
     samples = 0
-    while samples < policy.budget
+    expired = false
+    path = Tuple{typeof(root),Int}[]
+    while samples < budget && !expired
         certified, a = certify(root)
-        certified && return decision(root, a, true, samples, certificate_model)
-        horizon == 1 && break
+        certified && return decision(root, actions, a, true, samples, certificate_model)
+        root.remaining == 1 && break
         node = root
-        path = Tuple{Node,Int}[]
-        # The simulator stops on entry. In the planning MDP its zero-reward
-        # absorbing kernel pads a sampled trajectory to H-1 (Algorithm 1, line 10).
-        while node.remaining > 1 && samples < policy.budget
+        empty!(path)
+        while node.remaining > 1 && samples < budget
+            if !within_time()
+                expired = true
+                break
+            end
             a = best_action(node, :upper, policy.rng)
             prediction = node.predictions[a]
             if isnothing(prediction)
-                prediction = predict(model, node.belief, a)
+                prediction = successor_prediction(policy, node.belief, actions[a])
                 node.predictions[a] = prediction
             end
             i = rand(policy.rng, DS.Distributions.Categorical(prediction.probabilities))
             samples += 1
             push!(path, (node, a))
+            remaining = node.remaining - 1
             node = get!(node.children[a], i) do
-                o = POMDPs.observations(model)[i]
-                child_belief = condition(model, prediction, a, o; particles=policy.planning_particles)
-                Node(model, child_belief, node.remaining - 1)
+                successor_node(policy, prediction, actions[a], i, remaining)
             end
         end
         for (parent, a) in Iterators.reverse(path)
-            backup!(parent, a, policy.radius)
+            backup!(parent, a, policy.radius, discount)
         end
     end
-    # Algorithm 1 checks certification at the start of a simulation. Its
-    # budget-exhaustion return uses projected Q and reports false (lines 22-23).
-    return decision(root, best_action(root, :projected, policy.rng), false, samples, certificate_model)
+    # The drone runner follows Algorithm 1's projected return at draw exhaustion.
+    # The collision runner also checks the last backup, including a timed partial path.
+    if certify_on_exit
+        certified, a = certify(root)
+        certified && return decision(root, actions, a, true, samples, certificate_model)
+    end
+    return decision(root, actions, best_action(root, :projected, policy.rng), false, samples, certificate_model)
 end
 
 POMDPs.action(p::CARPolicy, b::DS.ExactAdaptiveBelief) = search(p, b).action

@@ -1,0 +1,21 @@
+[model]
+machines = 3
+topology = "linear" # Use "independent" for machines without neighbors.
+discount = 0.95
+
+[experiment]
+trials = 100
+steps = 20
+simulation_seed = 42
+output_directory = "../test/output/bar_pomcp"
+
+[planning]
+seed = 1
+lookahead = 10
+simulations = 128
+simulation_budget_mode = "time_budget" # Use "time_budget" for a wall-clock simulation budget.
+simulation_time_budget_seconds = 1 #0.5
+epsilon = 0.05 # Posterior coverage of at least 1 - epsilon per transition row.
+
+[timing]
+profile_components = false

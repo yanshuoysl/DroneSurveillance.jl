@@ -62,7 +62,10 @@ function feasible_cdf_probabilities(theta, region::BetaCDFRegion; atol=1e-8)
 end
 
 function training_row(set::CDFTransitionRegion)
-    region = set.region
+    return training_row(set.region)
+end
+
+function training_row(region::BetaCDFRegion)
     width = region.upper .- region.lower
     slack = sum(width)
     slack == 0 && return copy(region.lower)
@@ -78,12 +81,15 @@ end
 
 """Solve the bounded-simplex row LP and evaluate its scalar dual bound."""
 function minimize_cdf_row(set::CDFTransitionRegion, costs)
-    region = set.region
+    return minimize_cdf_row(set.region, costs)
+end
+
+function minimize_cdf_row(region::BetaCDFRegion, costs)
     lower, upper = region.lower, region.upper
     length(costs) == length(lower) && all(isfinite, costs) ||
         throw(ArgumentError("expected one finite cost per CDF probability"))
     if all(==(first(costs)), costs)
-        return PrimalRowMinimum(training_row(set), first(costs), first(costs))
+        return PrimalRowMinimum(training_row(region), first(costs), first(costs))
     end
     theta = copy(lower)
     remaining = 1.0 - sum(theta)

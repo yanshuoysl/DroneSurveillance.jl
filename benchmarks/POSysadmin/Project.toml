@@ -1,0 +1,19 @@
+name = "POSysadmin"
+uuid = "a8048e76-6134-4aeb-be37-0a31c76ba6ba"
+version = "0.1.0"
+
+[deps]
+POMDPTools = "7588e00f-9cae-40de-98dc-e0c70c48cdd7"
+POMDPs = "a93abf59-7444-517b-a68a-c42f96afdd7d"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+
+[compat]
+POMDPTools = "1"
+POMDPs = "1"
+julia = "1.6"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]
